@@ -36,8 +36,9 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +55,12 @@ import dev.wick.app.ui.theme.LocalSolidGlass
 import dev.wick.app.ui.theme.rememberFeel
 import dev.wick.app.ui.theme.wickColors
 
+private val SheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+private val SheetTopSheenDark = Brush.verticalGradient(listOf(Color(0x0AFFFFFF), Color.Transparent))
+private val SheetTopSheenLight = Brush.verticalGradient(listOf(Color(0x38FFFFFF), Color.Transparent))
+private val SheetRimBorderDark = Brush.verticalGradient(listOf(Color(0x36FFFFFF), Color(0x0AFFFFFF)))
+private val SheetRimBorderLight = Brush.verticalGradient(listOf(Color(0xCCFFFFFF), Color(0x180F172A)))
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WickBottomSheet(
@@ -66,27 +73,14 @@ fun WickBottomSheet(
     val c = wickColors
     val solidGlass = LocalSolidGlass.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     val sheetBg = when {
         solidGlass && c.isDark -> Color(0xFF111622)
         solidGlass -> Color(0xFFF8FAFE)
         c.isDark -> Color(0xFA111622)
         else -> Color(0xFAF8FAFE)
     }
-    val topSheenBrush = Brush.verticalGradient(
-        colors = if (c.isDark) {
-            listOf(Color(0x0AFFFFFF), Color.Transparent)
-        } else {
-            listOf(Color(0x38FFFFFF), Color.Transparent)
-        },
-    )
-    val rimBorderBrush = Brush.verticalGradient(
-        colors = if (c.isDark) {
-            listOf(Color(0x36FFFFFF), Color(0x0AFFFFFF))
-        } else {
-            listOf(Color(0xCCFFFFFF), Color(0x180F172A))
-        },
-    )
+    val topSheenBrush = if (c.isDark) SheetTopSheenDark else SheetTopSheenLight
+    val rimBorderBrush = if (c.isDark) SheetRimBorderDark else SheetRimBorderLight
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -95,23 +89,31 @@ fun WickBottomSheet(
         containerColor = sheetBg,
         contentColor = c.ink,
         scrimColor = Color(0xBA03050A),
-        shape = sheetShape,
+        shape = SheetShape,
         dragHandle = null,
         contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
         // Ensure the modal's dialog window resizes for the IME + subtle Android 12+ blur behind scrim
+        // Configured once per window/solidGlass change instead of every recomposition.
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-        SideEffect {
+        LaunchedEffect(dialogWindow, solidGlass) {
             if (dialogWindow != null) {
                 runCatching {
                     @Suppress("DEPRECATION")
                     dialogWindow.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !solidGlass) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     runCatching {
-                        dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                        dialogWindow.attributes = dialogWindow.attributes.apply {
-                            blurBehindRadius = 24
+                        if (!solidGlass) {
+                            dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                            dialogWindow.attributes = dialogWindow.attributes.apply {
+                                blurBehindRadius = 24
+                            }
+                        } else {
+                            dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                            dialogWindow.attributes = dialogWindow.attributes.apply {
+                                blurBehindRadius = 0
+                            }
                         }
                     }
                 }
@@ -120,9 +122,9 @@ fun WickBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(sheetShape)
+                .clip(SheetShape)
                 .background(topSheenBrush)
-                .border(1.dp, rimBorderBrush, sheetShape)
+                .border(1.dp, rimBorderBrush, SheetShape)
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 18.dp),

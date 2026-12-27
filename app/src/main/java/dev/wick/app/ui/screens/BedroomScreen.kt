@@ -121,6 +121,23 @@ private val HueRainbowStops = listOf(
     Color(0xFFFF3B30),
 )
 
+private val WhiteColorModeOptions = listOf("White" to 0, "Color" to 1)
+private val KelvinRawStops = listOf(
+    2100 to Color(0xFFEA580C),
+    2700 to Color(0xFFF59E0B),
+    3500 to Color(0xFFEAB308),
+    5000 to Color(0xFF3B82F6),
+)
+private val SleepTimerMinutes = listOf(15, 30, 60)
+private val CuratedRgbSwatchRows = CuratedRgbSwatches.chunked(4)
+
+private data class TargetCapabilities(
+    val canUseColor: Boolean,
+    val canUseKelvin: Boolean,
+    val minKelvinBound: Int,
+    val maxKelvinBound: Int,
+)
+
 @Composable
 fun BedroomScreen(
     state: RoomState,
@@ -160,14 +177,37 @@ fun BedroomScreen(
     }
     var showSaveMoodDialog by remember { mutableStateOf(false) }
     var showHexSheet by remember { mutableStateOf(false) }
-    val lightTargets = state.targetDevices.filter { it.isLight }
-    val canUseColor = lightTargets.isEmpty() || lightTargets.any { it.supportsColor }
-    val kelvinTargets = lightTargets.filter { it.supportsKelvin }
-    val canUseKelvin = lightTargets.isEmpty() || kelvinTargets.isNotEmpty()
-    val rawMinK = kelvinTargets.minOfOrNull { it.minKelvin } ?: 2000
-    val rawMaxK = kelvinTargets.maxOfOrNull { it.maxKelvin } ?: 6500
-    val minKelvinBound = rawMinK.coerceIn(2000, 6000)
-    val maxKelvinBound = rawMaxK.coerceIn(minKelvinBound + 200, 6500)
+    val capabilities = remember(state.targetDevices) {
+        val targets = state.targetDevices
+        var hasLight = false
+        var anyColor = false
+        var anyKelvin = false
+        var rawMin = Int.MAX_VALUE
+        var rawMax = Int.MIN_VALUE
+        for (i in 0 until targets.size) {
+            val d = targets[i]
+            if (!d.isLight) continue
+            hasLight = true
+            if (d.supportsColor) anyColor = true
+            if (d.supportsKelvin) {
+                anyKelvin = true
+                if (d.minKelvin < rawMin) rawMin = d.minKelvin
+                if (d.maxKelvin > rawMax) rawMax = d.maxKelvin
+            }
+        }
+        val minBound = (if (anyKelvin) rawMin else 2000).coerceIn(2000, 6000)
+        val maxBound = (if (anyKelvin) rawMax else 6500).coerceIn(minBound + 200, 6500)
+        TargetCapabilities(
+            canUseColor = !hasLight || anyColor,
+            canUseKelvin = !hasLight || anyKelvin,
+            minKelvinBound = minBound,
+            maxKelvinBound = maxBound,
+        )
+    }
+    val canUseColor = capabilities.canUseColor
+    val canUseKelvin = capabilities.canUseKelvin
+    val minKelvinBound = capabilities.minKelvinBound
+    val maxKelvinBound = capabilities.maxKelvinBound
     LaunchedEffect(canUseColor) {
         if (!canUseColor && modeTab != 0) modeTab = 0
     }
@@ -272,7 +312,7 @@ fun BedroomScreen(
                 // Direct-drag segmented pill track: White | Color (auto-hidden for white-only bulbs)
                 if (canUseColor) {
                     WickSegmentedBar(
-                        options = listOf("White" to 0, "Color" to 1),
+                        options = WhiteColorModeOptions,
                         selected = modeTab,
                         onSelect = { modeTab = it },
                         style = WickSegmentedStyle.SOLID,
@@ -358,14 +398,10 @@ fun BedroomScreen(
                             }
 
                             // 4 visual Kelvin swatch pills clamped to detected hardware limits
-                            val rawStops = listOf(
-                                2100 to Color(0xFFEA580C),
-                                2700 to Color(0xFFF59E0B),
-                                3500 to Color(0xFFEAB308),
-                                5000 to Color(0xFF3B82F6),
-                            )
-                            val stops = rawStops.map { (k, col) -> k.coerceIn(minKelvinBound, maxKelvinBound) to col }
-                                .distinctBy { it.first }
+                            val stops = remember(minKelvinBound, maxKelvinBound) {
+                                KelvinRawStops.map { (k, col) -> k.coerceIn(minKelvinBound, maxKelvinBound) to col }
+                                    .distinctBy { it.first }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -509,7 +545,7 @@ fun BedroomScreen(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            CuratedRgbSwatches.chunked(4).forEach { rowSwatches ->
+                            CuratedRgbSwatchRows.forEach { rowSwatches ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -806,7 +842,7 @@ fun BedroomScreen(
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(15, 30, 60).forEach { mins ->
+                        SleepTimerMinutes.forEach { mins ->
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
@@ -833,9 +869,9 @@ fun BedroomScreen(
             }
         }
 
-        // Adaptive Lamp Cards: full-width hero for 1 lamp (or trailing odd lamp), 2-col bento for pairs
-        item {
-            if (scopedDevices.isEmpty()) {
+        // Virtualized Per-Device Lamp Cards directly inside LazyColumn
+        if (scopedDevices.isEmpty()) {
+            item(key = "bedroom_empty") {
                 val shape = RoundedCornerShape(22.dp)
                 Column(
                     modifier = Modifier
@@ -856,17 +892,19 @@ fun BedroomScreen(
                         textAlign = TextAlign.Center,
                     )
                 }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    scopedDevices.forEach { device ->
-                        DeviceDimmerCard(
-                            device = device,
-                            showRoomInSubtitle = false,
-                            onTogglePower = { onToggleDevice(device.id) },
-                            onScrubBrightness = { pct -> onScrubDeviceBrightness(device.id, pct) },
-                        )
-                    }
-                }
+            }
+        } else {
+            items(
+                items = scopedDevices,
+                key = { "bedroom_dev_${it.id}" },
+            ) { device ->
+                val deviceId = device.id
+                DeviceDimmerCard(
+                    device = device,
+                    showRoomInSubtitle = false,
+                    onTogglePower = { onToggleDevice(deviceId) },
+                    onScrubBrightness = { pct -> onScrubDeviceBrightness(deviceId, pct) },
+                )
             }
         }
     }

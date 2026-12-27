@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -37,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,8 +76,11 @@ import dev.wick.app.ui.theme.kelvinOrbColors
 import dev.wick.app.ui.theme.rememberFeel
 import dev.wick.app.ui.theme.wickColors
 import kotlinx.coroutines.delay
-import java.util.Calendar
+import java.util.TimeZone
 import kotlin.math.roundToInt
+
+private val HeroPhotoFilterOn = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.0f) })
+private val HeroPhotoFilterOff = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.10f) })
 
 @Composable
 fun HomeScreen(
@@ -113,18 +118,50 @@ fun HomeScreen(
 
     var nowEpochMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.sleepTimerEndEpochMs) {
-        if (state.sleepTimerEndEpochMs != null) {
-            while (true) {
-                nowEpochMs = System.currentTimeMillis()
-                delay(15_000L)
-            }
+        val endMs = state.sleepTimerEndEpochMs ?: return@LaunchedEffect
+        while (true) {
+            val now = System.currentTimeMillis()
+            nowEpochMs = now
+            val remainingMs = endMs - now
+            if (remainingMs <= 0L) break
+            delay(remainingMs.coerceAtMost(15_000L))
         }
     }
 
-    val greeting = RoomState.greetingForHour(
-        hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
-        userName = state.settings.userName,
-    )
+    var currentHour by remember { mutableIntStateOf(RoomState.currentLocalHourOfDay()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val nowMs = System.currentTimeMillis()
+            val localMs = nowMs + TimeZone.getDefault().getOffset(nowMs)
+            currentHour = Math.floorMod(Math.floorDiv(localMs, 3_600_000L), 24L).toInt()
+            val msUntilNextHour = (3_600_000L - Math.floorMod(localMs, 3_600_000L)).coerceAtLeast(1_000L)
+            delay(msUntilNextHour)
+        }
+    }
+
+    var nextRoutine by remember(state.routines) { mutableStateOf(state.nextRoutine) }
+    LaunchedEffect(state.routines) {
+        while (true) {
+            val nowMs = System.currentTimeMillis()
+            val key = RoomState.currentLocalMinuteAndDayKey(nowMs)
+            val nowMin = (key and 0xFFFFFFFFL).toInt()
+            val nowDay = (key ushr 32).toInt()
+            val upcoming = state.nextRoutineAt(nowMin, nowDay)
+            nextRoutine = upcoming
+            if (upcoming == null) break
+            val waitMinutes = RoomState.minutesUntilRoutine(upcoming, nowMin, nowDay)
+            val msIntoMinute = Math.floorMod(nowMs, 60_000L)
+            val delayMs = (waitMinutes * 60_000L - msIntoMinute + 1_000L).coerceIn(1_000L, 3_600_000L)
+            delay(delayMs)
+        }
+    }
+
+    val greeting = remember(currentHour, state.settings.userName) {
+        RoomState.greetingForHour(
+            hourOfDay = currentHour,
+            userName = state.settings.userName,
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -225,22 +262,23 @@ fun HomeScreen(
                 }
             }
 
-            items(
-                items = rooms.withIndex().toList(),
-                key = { (_, room) -> "room_bar_${room.name.lowercase()}" },
-            ) { (idx, room) ->
+            itemsIndexed(
+                items = rooms,
+                key = { _, room -> "room_bar_${room.name.lowercase()}" },
+            ) { idx, room ->
+                val roomName = room.name
                 RoomDimmerPhotoCard(
                     room = room,
                     roomIndex = idx,
-                    onOpenRoom = { onSelectRoom(room.name) },
-                    onTogglePower = { onToggleRoomPower(room.name) },
-                    onScrubBrightness = { pct -> onScrubRoomBrightness(room.name, pct) },
+                    onOpenRoom = { onSelectRoom(roomName) },
+                    onTogglePower = { onToggleRoomPower(roomName) },
+                    onScrubBrightness = { pct -> onScrubRoomBrightness(roomName, pct) },
                 )
             }
 
             // Quiet quick-access row for Routines & All Presets below the room stack
             item(key = "multiroom_footer_shortcuts") {
-                val next = state.nextRoutine
+                val next = nextRoutine
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     MiniShortcutTile(
                         tone = c.amber,
@@ -381,9 +419,7 @@ fun HomeScreen(
                         painter = painterResource(id = presetPhotoRes(roomCoverPreset)),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        colorFilter = ColorFilter.colorMatrix(
-                            ColorMatrix().apply { setToSaturation(if (displayPower) 1.0f else 0.10f) },
-                        ),
+                        colorFilter = if (displayPower) HeroPhotoFilterOn else HeroPhotoFilterOff,
                         alpha = if (displayPower) 0.20f else 0.08f,
                         modifier = Modifier.matchParentSize(),
                     )
@@ -482,25 +518,27 @@ fun HomeScreen(
                 }
 
                 // Compact Device Scope Row (only when >= 2 lamps in current room scope)
-                if (state.scopedRoomDevices.size >= 2) {
+                val scopedDevices = state.scopedRoomDevices
+                if (scopedDevices.size >= 2) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         item(key = "scope_all") {
                             ScopePill(
-                                label = "All (${state.scopedRoomDevices.size})",
+                                label = "All (${scopedDevices.size})",
                                 selected = state.selectedDeviceId == null,
                                 dotColor = null,
                                 onClick = { onSelectDeviceScope(null) },
                             )
                         }
-                        items(state.scopedRoomDevices, key = { "scope_${it.id}" }) { device ->
+                        items(scopedDevices, key = { "scope_${it.id}" }) { device ->
+                            val deviceId = device.id
                             ScopePill(
                                 label = device.name,
-                                selected = state.selectedDeviceId == device.id,
+                                selected = state.selectedDeviceId == deviceId,
                                 dotColor = if (device.isOn) c.mint else Color(0xFF64748B),
-                                onClick = { onSelectDeviceScope(device.id) },
+                                onClick = { onSelectDeviceScope(deviceId) },
                             )
                         }
                     }
@@ -718,7 +756,7 @@ fun HomeScreen(
                     onClick = onOpenBedroom,
                     modifier = Modifier.weight(1f),
                 )
-                val next = state.nextRoutine
+                val next = nextRoutine
                 MiniShortcutTile(
                     tone = c.plum,
                     title = next?.name ?: "Routines",
