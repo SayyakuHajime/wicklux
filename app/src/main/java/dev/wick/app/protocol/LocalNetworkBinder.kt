@@ -5,6 +5,12 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -27,9 +33,16 @@ interface LanNetworkProvider {
 
 object NoOpLanNetworkProvider : LanNetworkProvider
 
-class AndroidLanNetworkProvider(context: Context) : LanNetworkProvider {
-    private val cm: ConnectivityManager? =
-        context.applicationContext.getSystemService(ConnectivityManager::class.java)
+class AndroidLanNetworkProvider internal constructor(
+    private val cmProvider: () -> ConnectivityManager?,
+    callbackDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : LanNetworkProvider {
+    constructor(context: Context) : this(
+        cmProvider = connectivityManagerProvider(context.applicationContext),
+        callbackDispatcher = Dispatchers.IO,
+    )
+
+    private val cm: ConnectivityManager? by lazy(LazyThreadSafetyMode.PUBLICATION) { cmProvider() }
 
     @Volatile
     private var cachedWifiNetwork: Network? = null
@@ -38,57 +51,76 @@ class AndroidLanNetworkProvider(context: Context) : LanNetworkProvider {
     private var cachedVpnActive: Boolean? = null
 
     private val activeVpnNetworks = Collections.synchronizedSet(mutableSetOf<Network>())
+    private val registrationScope = CoroutineScope(SupervisorJob() + callbackDispatcher)
 
-    init {
-        cm?.let { manager ->
-            runCatching {
-                val wifiReq = NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .build()
-                manager.registerNetworkCallback(
-                    wifiReq,
-                    object : ConnectivityManager.NetworkCallback() {
-                        override fun onAvailable(network: Network) {
-                            cachedWifiNetwork = network
-                        }
+    /**
+     * Offloads the two ConnectivityManager.registerNetworkCallback() Binder IPCs off the
+     * calling thread (Main Thread during WickRepository init) onto Dispatchers.IO.
+     * Queries arriving before registration finishes fall back safely via activeNetwork/allNetworks.
+     */
+    internal val registrationJob: Job = registrationScope.launch {
+        cm?.let { manager -> registerCallbacks(manager) }
+    }
 
-                        override fun onLost(network: Network) {
-                            if (cachedWifiNetwork == network) {
-                                cachedWifiNetwork = findWifiNetwork()
-                            }
-                        }
-                    },
-                )
-            }
-            runCatching {
-                val vpnReq = NetworkRequest.Builder()
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-                    .build()
-                manager.registerNetworkCallback(
-                    vpnReq,
-                    object : ConnectivityManager.NetworkCallback() {
-                        override fun onAvailable(network: Network) {
-                            activeVpnNetworks.add(network)
-                            cachedVpnActive = true
-                        }
+    private fun registerCallbacks(manager: ConnectivityManager) {
+        runCatching {
+            val wifiReq = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            manager.registerNetworkCallback(
+                wifiReq,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        cachedWifiNetwork = network
+                    }
 
-                        override fun onLost(network: Network) {
-                            activeVpnNetworks.remove(network)
-                            cachedVpnActive = activeVpnNetworks.isNotEmpty()
+                    override fun onLost(network: Network) {
+                        if (cachedWifiNetwork == network) {
+                            cachedWifiNetwork = findWifiNetwork()
                         }
-                    },
-                )
-            }
+                    }
+                },
+            )
+        }
+        runCatching {
+            val vpnReq = NetworkRequest.Builder()
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                .build()
+            manager.registerNetworkCallback(
+                vpnReq,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        activeVpnNetworks.add(network)
+                        cachedVpnActive = true
+                    }
+
+                    override fun onLost(network: Network) {
+                        activeVpnNetworks.remove(network)
+                        cachedVpnActive = activeVpnNetworks.isNotEmpty()
+                    }
+                },
+            )
         }
     }
 
     private fun findWifiNetwork(): Network? {
         val manager = cm ?: return null
+        val active = runCatching { manager.activeNetwork }.getOrNull()
+        if (active != null) {
+            val caps = runCatching { manager.getNetworkCapabilities(active) }.getOrNull()
+            if (caps != null &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            ) {
+                return active
+            }
+        }
         @Suppress("DEPRECATION")
         val networks = runCatching { manager.allNetworks }.getOrNull() ?: return null
         return networks.firstOrNull { net ->
+            if (net == active) return@firstOrNull false
             val caps = runCatching { manager.getNetworkCapabilities(net) }.getOrNull() ?: return@firstOrNull false
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -197,6 +229,14 @@ class AndroidLanNetworkProvider(context: Context) : LanNetworkProvider {
         return networks.any { net ->
             runCatching { manager.getNetworkCapabilities(net) }.getOrNull()
                 ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }
+
+    companion object {
+        private fun connectivityManagerProvider(appContext: Context): () -> ConnectivityManager? = {
+            runCatching {
+                appContext.getSystemService(ConnectivityManager::class.java)
+            }.getOrNull()
         }
     }
 }
