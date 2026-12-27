@@ -57,4 +57,45 @@ class MoodCoverSecurityTest {
         assertEquals(2, MoodCoverStore.computeSampleSize(1920, 1080))
         assertEquals(8, MoodCoverStore.computeSampleSize(4000, 3000))
     }
+
+    @Test
+    fun magicByteSnifferAcceptsSafeRastersAndRejectsScriptsAndContainers() {
+        // Valid raster magic headers
+        assertTrue(MoodCoverStore.hasAllowedImageMagic(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())))
+        assertTrue(
+            MoodCoverStore.hasAllowedImageMagic(
+                byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D),
+            ),
+        )
+        assertTrue(MoodCoverStore.hasAllowedImageMagic("RIFF\u0024\u0000\u0000\u0000WEBP".toByteArray(Charsets.ISO_8859_1)))
+        assertTrue(MoodCoverStore.hasAllowedImageMagic("\u0000\u0000\u0000\u0018ftypheic".toByteArray(Charsets.ISO_8859_1)))
+        assertTrue(MoodCoverStore.hasAllowedImageMagic("\u0000\u0000\u0000\u0018ftypavif".toByteArray(Charsets.ISO_8859_1)))
+        assertTrue(MoodCoverStore.hasAllowedImageMagic("\u0000\u0000\u0000\u0018ftypmif1".toByteArray(Charsets.ISO_8859_1)))
+
+        // Rejected formats: SVG, XML, HTML, PDF, ZIP/APK, MP4 video, empty/short
+        assertFalse(MoodCoverStore.hasAllowedImageMagic("<svg xmlns=\"http://www.w3.org/2000/svg\">".toByteArray()))
+        assertFalse(MoodCoverStore.hasAllowedImageMagic("<?xml version=\"1.0\"?>".toByteArray()))
+        assertFalse(MoodCoverStore.hasAllowedImageMagic("<!DOCTYPE html><html>".toByteArray()))
+        assertFalse(MoodCoverStore.hasAllowedImageMagic("%PDF-1.7\n1 0 obj".toByteArray()))
+        assertFalse(MoodCoverStore.hasAllowedImageMagic("PK\u0003\u0004\u0014\u0000\u0000\u0000".toByteArray(Charsets.ISO_8859_1)))
+        assertFalse(MoodCoverStore.hasAllowedImageMagic("\u0000\u0000\u0000\u0018ftypmp42".toByteArray(Charsets.ISO_8859_1)))
+        assertFalse(MoodCoverStore.hasAllowedImageMagic(byteArrayOf()))
+        assertFalse(MoodCoverStore.hasAllowedImageMagic(byteArrayOf(0xFF.toByte(), 0xD8.toByte())))
+    }
+
+    @Test
+    fun extremeAspectRatiosAreBoundedBySampleSizeAndCenterCrop() {
+        val wideCrop = MoodCoverStore.computeCenterCropRect(12_000, 639)
+        assertEquals(639, wideCrop.height)
+        assertEquals(959, wideCrop.width)
+        assertTrue(MoodCoverStore.computeSampleSize(wideCrop.width, wideCrop.height) >= 2)
+        // Even without region decoder (fallback), full-image sample size must prevent OOM
+        assertTrue(MoodCoverStore.computeSampleSize(12_000, 639) >= 8)
+
+        val tallCrop = MoodCoverStore.computeCenterCropRect(480, 12_000)
+        assertEquals(480, tallCrop.width)
+        assertEquals(320, tallCrop.height)
+        assertEquals(1, MoodCoverStore.computeSampleSize(tallCrop.width, tallCrop.height))
+        assertTrue(MoodCoverStore.computeSampleSize(480, 12_000) >= 8)
+    }
 }
