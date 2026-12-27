@@ -95,16 +95,65 @@ fun defaultCoverPresetFor(kelvin: Int, rgb: Triple<Int, Int, Int>?): ScenePreset
     }
 }
 
+private sealed interface MoodCoverState {
+    data object None : MoodCoverState
+    data object Loading : MoodCoverState
+    data class Ready(val bitmap: ImageBitmap) : MoodCoverState
+    data object Missing : MoodCoverState
+}
+
 @Composable
-fun rememberMoodCoverBitmap(coverFileName: String?): ImageBitmap? {
+private fun rememberMoodCoverState(
+    coverFileName: String?,
+    reqWidth: Int = MoodCoverStore.TARGET_WIDTH,
+    reqHeight: Int = MoodCoverStore.TARGET_HEIGHT,
+): MoodCoverState {
     val context = LocalContext.current
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = coverFileName) {
-        value = if (coverFileName != null && MoodCoverStore.isValidCoverFileName(coverFileName)) {
-            withContext(Dispatchers.IO) {
-                MoodCoverStore.decodeSavedCover(context, coverFileName)?.asImageBitmap()
-            }
-        } else {
-            null
+    val isValid = remember(coverFileName) {
+        coverFileName != null && MoodCoverStore.isValidCoverFileName(coverFileName)
+    }
+    if (!isValid) return MoodCoverState.None
+
+    val cached = remember(coverFileName, reqWidth, reqHeight) {
+        MoodCoverStore.getCachedCover(coverFileName, reqWidth, reqHeight)?.asImageBitmap()
+    }
+    if (cached != null) return MoodCoverState.Ready(cached)
+
+    val state by produceState<MoodCoverState>(
+        initialValue = MoodCoverState.Loading,
+        key1 = coverFileName,
+        key2 = reqWidth,
+        key3 = reqHeight,
+    ) {
+        val decoded = withContext(Dispatchers.IO) {
+            MoodCoverStore.decodeSavedCover(context, coverFileName, reqWidth, reqHeight)?.asImageBitmap()
+        }
+        value = if (decoded != null) MoodCoverState.Ready(decoded) else MoodCoverState.Missing
+    }
+    return state
+}
+
+@Composable
+fun rememberMoodCoverBitmap(
+    coverFileName: String?,
+    reqWidth: Int = MoodCoverStore.TARGET_WIDTH,
+    reqHeight: Int = MoodCoverStore.TARGET_HEIGHT,
+): ImageBitmap? = when (val state = rememberMoodCoverState(coverFileName, reqWidth, reqHeight)) {
+    is MoodCoverState.Ready -> state.bitmap
+    else -> null
+}
+
+@Composable
+private fun rememberPresetThumbnailBitmap(resId: Int): ImageBitmap? {
+    val context = LocalContext.current
+    val cached = remember(resId) {
+        MoodCoverStore.getCachedPresetThumbnail(resId)?.asImageBitmap()
+    }
+    if (cached != null) return cached
+
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = resId) {
+        value = withContext(Dispatchers.IO) {
+            MoodCoverStore.decodePresetThumbnail(context, resId)?.asImageBitmap()
         }
     }
     return bitmap
@@ -125,7 +174,7 @@ fun CustomMoodPhotoCard(
 ) {
     val c = wickColors
     val feel = rememberFeel()
-    val customBitmap = rememberMoodCoverBitmap(mood.coverImageFile)
+    val coverState = rememberMoodCoverState(mood.coverImageFile)
     val fallbackPreset = remember(mood.coverPresetId, mood.kelvin, mood.rgb) {
         ScenePreset.byId(mood.coverPresetId) ?: defaultCoverPresetFor(mood.kelvin, mood.rgb)
     }
@@ -137,23 +186,44 @@ fun CustomMoodPhotoCard(
             .clip(tileShape)
             .springPressable(isCard = true, onClick = onClick),
     ) {
-        if (customBitmap != null) {
-            Image(
-                bitmap = customBitmap,
-                contentDescription = mood.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Image(
-                painter = painterResource(id = presetPhotoRes(fallbackPreset)),
-                contentDescription = mood.name,
-                contentScale = ContentScale.Crop,
-                colorFilter = ColorFilter.colorMatrix(
-                    ColorMatrix().apply { setToSaturation(1.10f) },
-                ),
-                modifier = Modifier.fillMaxSize(),
-            )
+        when (coverState) {
+            is MoodCoverState.Ready -> {
+                Image(
+                    bitmap = coverState.bitmap,
+                    contentDescription = mood.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            MoodCoverState.Loading -> {
+                val placeholderBrush = remember(mood.rgb, mood.kelvin) {
+                    val tint = mood.rgb?.let { Color(it.first, it.second, it.third) }
+                        ?: kelvinOrbColors(mood.kelvin).first
+                    Brush.linearGradient(
+                        listOf(
+                            tint.copy(alpha = 0.42f),
+                            Color(0xFF141A29),
+                            Color(0xFF0B0E17),
+                        ),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(placeholderBrush),
+                )
+            }
+            MoodCoverState.None, MoodCoverState.Missing -> {
+                Image(
+                    painter = painterResource(id = presetPhotoRes(fallbackPreset)),
+                    contentDescription = mood.name,
+                    contentScale = ContentScale.Crop,
+                    colorFilter = ColorFilter.colorMatrix(
+                        ColorMatrix().apply { setToSaturation(1.10f) },
+                    ),
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
         // Calibrated 3-stop cinematic scrim keeping photography clear while anchoring typography
@@ -328,7 +398,7 @@ fun SaveCustomMoodSheet(
     DisposableEffect(Unit) {
         onDispose {
             if (!savedCommitted) {
-                importedCoverFile?.let { MoodCoverStore.deleteCover(context, it) }
+                importedCoverFile?.let { MoodCoverStore.deleteCoverAsync(context, it) }
             }
         }
     }
@@ -346,7 +416,7 @@ fun SaveCustomMoodSheet(
             isImporting = false
             when (result) {
                 is MoodCoverStore.ImportResult.Success -> {
-                    importedCoverFile?.let { old -> MoodCoverStore.deleteCover(context, old) }
+                    importedCoverFile?.let { old -> MoodCoverStore.deleteCoverAsync(context, old) }
                     importedCoverFile = result.fileName
                 }
                 is MoodCoverStore.ImportResult.Failure -> {
@@ -728,18 +798,35 @@ fun SaveCustomMoodSheet(
                             )
                             .springPressable {
                                 feel(Feel.TICK)
-                                importedCoverFile?.let { old -> MoodCoverStore.deleteCover(context, old) }
+                                importedCoverFile?.let { old -> MoodCoverStore.deleteCoverAsync(context, old) }
                                 importedCoverFile = null
                                 importError = null
                                 selectedPreset = preset
                             },
                     ) {
-                        Image(
-                            painter = painterResource(id = presetPhotoRes(preset)),
-                            contentDescription = preset.label,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        val thumbBitmap = rememberPresetThumbnailBitmap(presetPhotoRes(preset))
+                        if (thumbBitmap != null) {
+                            Image(
+                                bitmap = thumbBitmap,
+                                contentDescription = preset.label,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            val tint = remember(preset) {
+                                preset.rgb?.let { Color(it.first, it.second, it.third) }
+                                    ?: kelvinOrbColors(preset.kelvin).first
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(tint.copy(alpha = 0.45f), Color(0xFF141A29)),
+                                        ),
+                                    ),
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()

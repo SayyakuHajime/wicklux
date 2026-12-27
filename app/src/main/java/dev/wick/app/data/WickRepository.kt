@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -60,9 +61,24 @@ class WickRepository(private val context: Context) {
     private var lastMacRecoveryMs: Long = 0L
     private val macRecoveryMutex = Mutex()
     private val widgetCommandSeq = AtomicLong(0L)
+    private val moodOrphansPruned = AtomicBoolean(false)
     private var persistJob: Job? = null
     private var scrubDispatchJob: Job? = null
     private var lastScrubSendMs: Long = 0L
+
+    init {
+        pruneOrphanedMoodCoversOnce()
+    }
+
+    private fun pruneOrphanedMoodCoversOnce() {
+        if (!moodOrphansPruned.compareAndSet(false, true)) return
+        scope.launch {
+            val activeFiles = _state.value.customMoods
+                .mapNotNull { it.coverImageFile }
+                .toSet()
+            MoodCoverStore.pruneOrphans(appContext, activeFiles)
+        }
+    }
 
     private fun enrichWhiteBlend(command: LightCommand): LightCommand =
         if (command.power &&
@@ -179,7 +195,10 @@ class WickRepository(private val context: Context) {
         val removed = _state.value.customMoods.firstOrNull { it.id == moodId }
         mutate { it.copy(customMoods = it.customMoods.filterNot { m -> m.id == moodId }) }
         removed?.coverImageFile?.let { fileName ->
-            MoodCoverStore.deleteCover(appContext, fileName)
+            MoodCoverStore.evictFromCache(fileName)
+            scope.launch {
+                MoodCoverStore.deleteCover(appContext, fileName)
+            }
         }
         emitBanner("Removed custom mood")
     }
