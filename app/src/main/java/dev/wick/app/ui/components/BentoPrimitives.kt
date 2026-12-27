@@ -1,14 +1,9 @@
 package dev.wick.app.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateIntAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -56,7 +51,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -84,13 +81,15 @@ fun Modifier.springPressable(
     val motion = LocalMotionPreset.current
     val feel = rememberFeel()
     var pressed by remember { mutableStateOf(false) }
+    val pressSpec = remember { WickMotion.settle<Float>() }
+    val releaseSpec = remember(motion) { WickMotion.pop(motion) }
     val scale by animateFloatAsState(
         targetValue = if (pressed) {
             if (isCard) WickMotion.cardPressScale(motion) else WickMotion.pressScale(motion)
         } else {
             1f
         },
-        animationSpec = if (pressed) WickMotion.settle() else WickMotion.pop(motion),
+        animationSpec = if (pressed) pressSpec else releaseSpec,
         label = "pressScale",
     )
     this
@@ -103,8 +102,11 @@ fun Modifier.springPressable(
                 awaitPointerEventScope {
                     awaitFirstDown(requireUnconsumed = false)
                     pressed = true
-                    waitForUpOrCancellation()
-                    pressed = false
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        pressed = false
+                    }
                 }
             }
         }
@@ -143,6 +145,88 @@ fun GlassCircleButton(
     }
 }
 
+internal data class GlowingOrbCacheKey(
+    val widthPx: Int,
+    val heightPx: Int,
+    val power: Boolean,
+    val warmArgb: Int,
+    val deepArgb: Int,
+    val energyMilli: Int,
+    val insetPx: Int,
+)
+
+internal class GlowingOrbDrawCache<T>(
+    private val builder: (GlowingOrbCacheKey) -> T,
+) {
+    private var lastKey: GlowingOrbCacheKey? = null
+    private var cached: T? = null
+
+    var buildCount: Int = 0
+        private set
+
+    fun getOrBuild(key: GlowingOrbCacheKey): T {
+        val existing = cached
+        if (existing != null && lastKey == key) {
+            return existing
+        }
+        val built = builder(key)
+        lastKey = key
+        cached = built
+        buildCount += 1
+        return built
+    }
+
+    fun getOrBuild(
+        widthPx: Int,
+        heightPx: Int,
+        power: Boolean,
+        warmArgb: Int,
+        deepArgb: Int,
+        energyMilli: Int,
+        insetPx: Int,
+    ): T {
+        val existing = cached
+        val prev = lastKey
+        if (existing != null && prev != null &&
+            prev.widthPx == widthPx &&
+            prev.heightPx == heightPx &&
+            prev.power == power &&
+            prev.warmArgb == warmArgb &&
+            prev.deepArgb == deepArgb &&
+            prev.energyMilli == energyMilli &&
+            prev.insetPx == insetPx
+        ) {
+            return existing
+        }
+        return getOrBuild(
+            GlowingOrbCacheKey(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                power = power,
+                warmArgb = warmArgb,
+                deepArgb = deepArgb,
+                energyMilli = energyMilli,
+                insetPx = insetPx,
+            ),
+        )
+    }
+}
+
+private data class GlowingOrbDrawBundle(
+    val center: Offset,
+    val radius: Float,
+    val auraBrush: Brush? = null,
+    val auraRadius: Float = 0f,
+    val bodyBrush: Brush? = null,
+    val highlightBrush: Brush? = null,
+    val highlightCenter: Offset = Offset.Zero,
+    val highlightRadius: Float = 0f,
+    val rimBrush: Brush? = null,
+    val arcTopLeft: Offset = Offset.Zero,
+    val arcSize: Size = Size.Zero,
+    val offBrush: Brush? = null,
+)
+
 @Composable
 fun GlowingOrb(
     power: Boolean,
@@ -170,6 +254,7 @@ fun GlowingOrb(
     val warm by animateColorAsState(targetWarm, tween(340), label = "orbWarm")
     val deep by animateColorAsState(targetDeep, tween(340), label = "orbDeep")
     val motion = LocalMotionPreset.current
+    val density = LocalDensity.current
     val scale by animateFloatAsState(
         targetValue = if (power) 1f else 0.90f,
         animationSpec = WickMotion.pop(motion),
@@ -180,99 +265,145 @@ fun GlowingOrb(
         animationSpec = WickMotion.settle(),
         label = "orbAlpha",
     )
-    val breath = if (power) {
-        val infinite = rememberInfiniteTransition(label = "orbBreath")
-        infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 4200, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "orbPulse",
-        ).value
-    } else {
-        0f
+    val glowEnergy by animateFloatAsState(
+        targetValue = if (power) 1f else 0f,
+        animationSpec = WickMotion.settle(),
+        label = "orbEnergy",
+    )
+    val rimStroke = remember(density) {
+        Stroke(width = with(density) { 1.6.dp.toPx() }, cap = StrokeCap.Round)
     }
-    Spacer(
+    val insetPx = remember(density) { with(density) { 2.dp.toPx() } }
+    val drawCache = remember {
+        GlowingOrbDrawCache { key ->
+            val wf = key.widthPx.toFloat()
+            val hf = key.heightPx.toFloat()
+            val center = Offset(wf / 2f, hf / 2f)
+            val r = (minOf(wf, hf) / 2f).coerceAtLeast(1f)
+            if (key.power) {
+                val warmColor = Color(key.warmArgb)
+                val deepColor = Color(key.deepArgb)
+                val energy = key.energyMilli / 1000f
+                val auraRadius = r * (1.54f + 0.10f * energy)
+                val highlightCenter = Offset(center.x - r * 0.22f, center.y - r * 0.24f)
+                val highlightRadius = r * 0.52f
+                val inset = key.insetPx.toFloat()
+                val arcSpan = ((r - inset) * 2f).coerceAtLeast(1f)
+                GlowingOrbDrawBundle(
+                    center = center,
+                    radius = r,
+                    auraBrush = Brush.radialGradient(
+                        colors = listOf(
+                            warmColor.copy(alpha = 0.42f + 0.10f * energy),
+                            warmColor.copy(alpha = 0.14f),
+                            Color.Transparent,
+                        ),
+                        center = center,
+                        radius = auraRadius,
+                    ),
+                    auraRadius = auraRadius,
+                    bodyBrush = Brush.radialGradient(
+                        colors = listOf(Color.White, warmColor, deepColor),
+                        center = Offset(center.x - r * 0.26f, center.y - r * 0.30f),
+                        radius = r * 1.18f,
+                    ),
+                    highlightBrush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.55f + 0.12f * energy),
+                            Color.Transparent,
+                        ),
+                        center = highlightCenter,
+                        radius = highlightRadius,
+                    ),
+                    highlightCenter = highlightCenter,
+                    highlightRadius = highlightRadius,
+                    rimBrush = Brush.linearGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.65f), Color.Transparent),
+                        start = Offset(center.x - r * 0.7f, center.y - r * 0.7f),
+                        end = Offset(center.x + r * 0.4f, center.y + r * 0.2f),
+                    ),
+                    arcTopLeft = Offset(center.x - r + inset, center.y - r + inset),
+                    arcSize = Size(arcSpan, arcSpan),
+                )
+            } else {
+                GlowingOrbDrawBundle(
+                    center = center,
+                    radius = r,
+                    offBrush = Brush.radialGradient(
+                        colors = listOf(Color(0xFF64748B), Color(0xFF273142)),
+                        center = Offset(center.x - r * 0.2f, center.y - r * 0.2f),
+                        radius = r,
+                    ),
+                )
+            }
+        }
+    }
+
+    Canvas(
         modifier = modifier
             .size(size)
             .graphicsLayer {
-                val liveScale = if (power) scale * (1f + 0.025f * breath) else scale
-                scaleX = liveScale
-                scaleY = liveScale
+                scaleX = scale
+                scaleY = scale
                 this.alpha = alpha
-            }
-            .drawWithCache {
-                val center = Offset(this.size.width / 2f, this.size.height / 2f)
-                val r = this.size.minDimension / 2f
-                val insetPx = 2.dp.toPx()
-                val arcStroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
-                val arcTopLeft = Offset(center.x - r + insetPx, center.y - r + insetPx)
-                val arcSize = Size((r - insetPx) * 2f, (r - insetPx) * 2f)
-                val highlightBrush = Brush.linearGradient(
-                    colors = listOf(Color.White.copy(alpha = 0.65f), Color.Transparent),
-                    start = Offset(center.x - r * 0.7f, center.y - r * 0.7f),
-                    end = Offset(center.x + r * 0.4f, center.y + r * 0.2f),
-                )
-                val offBrush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF64748B), Color(0xFF273142)),
-                    center = Offset(center.x - r * 0.2f, center.y - r * 0.2f),
-                    radius = r,
-                )
-                onDrawBehind {
-                    if (power) {
-                        val auraRadius = r * (1.54f + 0.14f * breath)
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    warm.copy(alpha = 0.42f + 0.10f * breath),
-                                    warm.copy(alpha = 0.14f),
-                                    Color.Transparent,
-                                ),
-                                center = center,
-                                radius = auraRadius,
-                            ),
-                            radius = auraRadius,
-                            center = center,
-                        )
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(Color.White, warm, deep),
-                                center = Offset(center.x - r * 0.26f, center.y - r * 0.30f),
-                                radius = r * 1.18f,
-                            ),
-                            radius = r,
-                            center = center,
-                        )
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(Color.White.copy(alpha = 0.55f + 0.15f * breath), Color.Transparent),
-                                center = Offset(center.x - r * 0.22f, center.y - r * 0.24f),
-                                radius = r * 0.52f,
-                            ),
-                            radius = r * 0.52f,
-                            center = Offset(center.x - r * 0.22f, center.y - r * 0.24f),
-                        )
-                        drawArc(
-                            brush = highlightBrush,
-                            startAngle = 205f,
-                            sweepAngle = 95f,
-                            useCenter = false,
-                            topLeft = arcTopLeft,
-                            size = arcSize,
-                            style = arcStroke,
-                        )
-                    } else {
-                        drawCircle(
-                            brush = offBrush,
-                            radius = r,
-                            center = center,
-                        )
-                    }
-                }
             },
-    )
+    ) {
+        val w = this.size.width.roundToInt()
+        val h = this.size.height.roundToInt()
+        if (w <= 0 || h <= 0) return@Canvas
+
+        val bundle = drawCache.getOrBuild(
+            widthPx = w,
+            heightPx = h,
+            power = power,
+            warmArgb = if (power) warm.toArgb() else 0,
+            deepArgb = if (power) deep.toArgb() else 0,
+            energyMilli = if (power) (glowEnergy * 1000f).roundToInt() else 0,
+            insetPx = insetPx.roundToInt(),
+        )
+        if (power) {
+            bundle.auraBrush?.let { aura ->
+                drawCircle(
+                    brush = aura,
+                    radius = bundle.auraRadius,
+                    center = bundle.center,
+                )
+            }
+            bundle.bodyBrush?.let { body ->
+                drawCircle(
+                    brush = body,
+                    radius = bundle.radius,
+                    center = bundle.center,
+                )
+            }
+            bundle.highlightBrush?.let { highlight ->
+                drawCircle(
+                    brush = highlight,
+                    radius = bundle.highlightRadius,
+                    center = bundle.highlightCenter,
+                )
+            }
+            bundle.rimBrush?.let { rim ->
+                drawArc(
+                    brush = rim,
+                    startAngle = 205f,
+                    sweepAngle = 95f,
+                    useCenter = false,
+                    topLeft = bundle.arcTopLeft,
+                    size = bundle.arcSize,
+                    style = rimStroke,
+                )
+            }
+        } else {
+            bundle.offBrush?.let { off ->
+                drawCircle(
+                    brush = off,
+                    radius = bundle.radius,
+                    center = bundle.center,
+                )
+            }
+        }
+    }
 }
 
 /** Smoothly animated integer readout with tabular numerals (zero jitter during transitions). */
