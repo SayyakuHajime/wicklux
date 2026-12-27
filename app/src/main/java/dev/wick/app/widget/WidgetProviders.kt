@@ -8,12 +8,19 @@ import dev.wick.app.WickApp
 import dev.wick.app.domain.WidgetSize
 
 abstract class BaseWickWidgetProvider(private val fallbackSize: WidgetSize) : AppWidgetProvider() {
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        WickWidgetRenderer.markFamilyEnabled(context, fallbackSize)
+    }
+
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        WickWidgetRenderer.markFamilyHasWidgets(context, fallbackSize, appWidgetIds.isNotEmpty())
+        if (appWidgetIds.isEmpty()) return
         val app = context.applicationContext as? WickApp ?: return
-        val state = app.repository.state.value
+        val snapshot = WickWidgetRenderer.WidgetSnapshot.from(app.repository.state.value)
         appWidgetIds.forEach { id ->
             val options = appWidgetManager.getAppWidgetOptions(id)
-            WickWidgetRenderer.updateWidgetInstance(context, appWidgetManager, id, options, fallbackSize, state)
+            WickWidgetRenderer.updateWidgetInstance(context, appWidgetManager, id, options, fallbackSize, snapshot)
         }
     }
 
@@ -23,9 +30,20 @@ abstract class BaseWickWidgetProvider(private val fallbackSize: WidgetSize) : Ap
         appWidgetId: Int,
         newOptions: Bundle,
     ) {
+        WickWidgetRenderer.markFamilyHasWidgets(context, fallbackSize, true)
         val app = context.applicationContext as? WickApp ?: return
         val state = app.repository.state.value
         WickWidgetRenderer.updateWidgetInstance(context, appWidgetManager, appWidgetId, newOptions, fallbackSize, state)
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        WickWidgetRenderer.onFamilyWidgetsDeleted(context, javaClass, fallbackSize)
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        WickWidgetRenderer.markFamilyDisabled(context, fallbackSize)
     }
 }
 

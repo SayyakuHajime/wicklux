@@ -14,9 +14,9 @@ class WickApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // Keep cold-start main thread <1ms so widget BroadcastReceiver dispatches immediately
+        // Keep cold-start main thread <1ms and skip redundant AlarmManager IPCs when already synced for this boot
         appScope.launch {
-            RoutineScheduler.syncAll(this@WickApp, repository.state.value.routines)
+            RoutineScheduler.syncIfNeeded(this@WickApp, repository.state.value.routines)
         }
     }
 }
