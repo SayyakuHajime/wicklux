@@ -1006,6 +1006,9 @@ class WickRepository internal constructor(
                     }.also { job ->
                         activeWidgetNetworkJob = job
                         job.invokeOnCompletion {
+                            if (!allDone.isCompleted) {
+                                allDone.complete(synchronized(deliveredResults) { deliveredResults.toList() })
+                            }
                             synchronized(widgetNetworkLock) {
                                 if (activeWidgetNetworkJob === job) {
                                     activeWidgetNetworkJob = null

@@ -584,18 +584,34 @@ class WidgetTileSchedulerBenchmarkTest {
         )
         val benchState = baseState.copy(selectedRoom = null, selectedDeviceId = null)
 
-        // Faithful pre-PR#3 per-widget work: repeated RoomState getters + list allocations + hex parsing
+        // Faithful pre-10WH per-widget work: unmemoized RoomState O(R*D) getters + list allocations + hex parsing
         fun legacyRender4Widgets(state: RoomState): Int {
             var sink = 0
             buckets.forEach { bucket ->
                 val isLight = state.settings.skyTheme == SkyTheme.LIGHT
-                val isPowerOn = state.displayPower
-                val brightness = state.displayBrightness
-                val kelvin = state.displayKelvin
-                val rgb = state.displayRgb
+                val activePlaceId = state.places.firstOrNull { it.id == state.activePlaceId }?.id
+                    ?: state.places.firstOrNull()?.id ?: PlaceItem.DEFAULT_ID
+                val placeDevices = state.devices.filter { it.placeId == activePlaceId }
+                val grouped = linkedMapOf<String, MutableList<LightDevice>>()
+                placeDevices.forEach { d ->
+                    val key = d.room.trim().ifBlank { "Bedroom" }
+                    val existingKey = grouped.keys.firstOrNull { it.equals(key, ignoreCase = true) } ?: key
+                    grouped.getOrPut(existingKey) { mutableListOf() }.add(d)
+                }
+                val scoped = if (state.selectedRoom == null) {
+                    placeDevices
+                } else {
+                    placeDevices.filter { it.room.equals(state.selectedRoom, ignoreCase = true) }
+                }
+                val ref = scoped.firstOrNull { it.isOn } ?: scoped.firstOrNull()
+                val isPowerOn = if (scoped.isEmpty()) state.power else scoped.any { it.isOn }
+                val brightness = ref?.brightness ?: state.brightness
+                val kelvin = ref?.kelvin ?: state.kelvin
+                val rgb = ref?.rgb ?: state.activeRgb
+                val roomName = state.selectedRoom ?: grouped.keys.firstOrNull() ?: "Bedroom"
                 sink = sink xor brightness xor kelvin xor (rgb?.first ?: 0)
                 // RoomName + hex colors
-                sink = sink xor state.roomName.length
+                sink = sink xor roomName.length
                 sink = sink xor parseHexColor(if (isPowerOn && isLight) "#0F172A" else "#F4F7FC")
                 sink = sink xor parseHexColor(if (isLight) "#64748B" else "#94A3B8")
                 sink = sink xor parseHexColor(if (isPowerOn) "#0B0E17" else "#CBD5E1")

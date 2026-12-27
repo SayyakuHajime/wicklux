@@ -103,60 +103,16 @@ object WickWidgetRenderer {
     ) {
         companion object {
             /**
-             * Single-pass O(D) projection of all widget-visible fields with zero intermediate
-             * `placeDevices`, `roomSummaries`, or `scopedRoomDevices` list allocations.
+             * O(1) projection leveraging [RoomState]'s memoized derived properties with zero
+             * intermediate collection allocations.
              */
             fun from(state: RoomState): WidgetSnapshot {
-                val activePlaceId = state.places.firstOrNull { it.id == state.activePlaceId }?.id
-                    ?: state.places.firstOrNull()?.id
-                    ?: PlaceItem.DEFAULT_ID
-
-                val selectedRoom = state.selectedRoom
-                val selectedDeviceId = state.selectedDeviceId
-
-                var firstPlaceRoom: String? = null
-                var hasScopedRoomDevice = false
-                var anyScopedRoomOn = false
-                var firstScopedRoomDevice: LightDevice? = null
-                var firstOnScopedRoomDevice: LightDevice? = null
-                var scopedDevice: LightDevice? = null
-
-                val devices = state.devices
-                for (i in devices.indices) {
-                    val d = devices[i]
-                    if (d.placeId != activePlaceId) continue
-                    val normalizedRoom = d.room.trim().ifBlank { "Bedroom" }
-                    if (firstPlaceRoom == null) {
-                        firstPlaceRoom = normalizedRoom
-                    }
-                    val inScopedRoom = selectedRoom == null || normalizedRoom.equals(selectedRoom, ignoreCase = true)
-                    if (!inScopedRoom) continue
-
-                    hasScopedRoomDevice = true
-                    if (d.isOn) {
-                        anyScopedRoomOn = true
-                        if (firstOnScopedRoomDevice == null) {
-                            firstOnScopedRoomDevice = d
-                        }
-                    }
-                    if (firstScopedRoomDevice == null) {
-                        firstScopedRoomDevice = d
-                    }
-                    if (selectedDeviceId != null && scopedDevice == null && d.id == selectedDeviceId) {
-                        scopedDevice = d
-                    }
-                }
-
-                val refDevice = scopedDevice ?: firstOnScopedRoomDevice ?: firstScopedRoomDevice
-                val displayPower = scopedDevice?.isOn ?: if (!hasScopedRoomDevice) state.power else anyScopedRoomOn
-                val displayBrightness = refDevice?.brightness ?: state.brightness
-                val displayKelvin = refDevice?.kelvin ?: state.kelvin
-                val displayRgb = when {
-                    scopedDevice != null -> scopedDevice.rgb
-                    selectedRoom != null && hasScopedRoomDevice -> refDevice?.rgb
-                    else -> refDevice?.rgb ?: state.activeRgb
-                }
-                val roomName = selectedRoom ?: firstPlaceRoom ?: "Bedroom"
+                val activePlaceId = state.activePlace.id
+                val displayPower = state.displayPower
+                val displayBrightness = state.displayBrightness
+                val displayKelvin = state.displayKelvin
+                val displayRgb = state.displayRgb
+                val roomName = state.roomName
                 val activeSceneId = state.activeScene?.id
                 val skyTheme = state.settings.skyTheme
                 val curatedScenes = resolveCuratedScenesPool(state.widgetPlan)
