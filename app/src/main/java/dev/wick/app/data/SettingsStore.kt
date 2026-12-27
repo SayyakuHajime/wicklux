@@ -20,14 +20,19 @@ import dev.wick.app.domain.WidgetSize
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal interface StatePersistence {
+    fun load(): RoomState
+    fun save(state: RoomState)
+}
+
 /**
  * Lightweight SharedPreferences store shared between the Compose app,
  * direct AppWidgetManager widget receivers, and local routine AlarmManager triggers.
  */
-class SettingsStore(context: Context) {
+class SettingsStore(context: Context) : StatePersistence {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun load(): RoomState {
+    override fun load(): RoomState {
         val power = prefs.getBoolean("power", true)
         val brightness = prefs.getInt("brightness", 64).coerceIn(1, 100)
         val kelvin = prefs.getInt("kelvin", 3000).coerceIn(2000, 6500)
@@ -94,7 +99,7 @@ class SettingsStore(context: Context) {
         )
     }
 
-    fun save(state: RoomState) {
+    override fun save(state: RoomState) {
         prefs.edit()
             .putString("places_json", encodePlaces(state.places))
             .putString("active_place_id", state.activePlaceId)

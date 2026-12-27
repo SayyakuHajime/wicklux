@@ -5,7 +5,6 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.util.SizeF
@@ -13,20 +12,57 @@ import android.view.View
 import android.widget.RemoteViews
 import dev.wick.app.MainActivity
 import dev.wick.app.R
+import dev.wick.app.domain.LightDevice
+import dev.wick.app.domain.PlaceItem
 import dev.wick.app.domain.RoomState
 import dev.wick.app.domain.SkyTheme
 import dev.wick.app.domain.WidgetLinkState
+import dev.wick.app.domain.WidgetPlan
 import dev.wick.app.domain.WidgetShortcut
 import dev.wick.app.domain.WidgetSize
 import java.util.concurrent.ConcurrentHashMap
 
+internal interface WidgetManagerAdapter {
+    fun getAppWidgetIds(providerClass: Class<*>): IntArray
+    fun getAppWidgetOptions(appWidgetId: Int): Bundle?
+    fun updateAppWidget(appWidgetId: Int, views: RemoteViews)
+}
+
+internal interface WidgetPresenceStore {
+    fun loadActiveFamilyMask(): Int
+    fun saveActiveFamilyMask(mask: Int)
+}
+
 /**
  * Direct AppWidgetManager RemoteViews renderer supporting ANY resized widget dimension (2x1 through 5x4+).
- * Uses Android 12+ multi-size RemoteViews maps tuned for Samsung One UI & Pixel grids,
- * launcher-matched corner radii, live radial ambient orb glow, and curated In-App Photo Mood Cards
- * scaling progressively from 2 shortcuts (2x2) up to 6 (4x3) and 8 (4x4+).
+ *
+ * Optimizations:
+ * - Deduplicates redraws via `WidgetRenderSignature` (skips non-widget mutations with 0 IPCs).
+ * - Tracks per-family active widget presence so 0-widget installs execute 0 `getAppWidgetIds` IPCs.
+ * - Precomputes a single O(D) `WidgetSnapshot` once per update batch (instead of O(W x 9 x D) + O(W x R x D)).
+ * - Uses pre-parsed `const val` ARGB colors and static `PhotoSlot` tables (0 `Color.parseColor` calls).
  */
 object WickWidgetRenderer {
+
+    private const val PREFS_NAME = "wick_widget_presence_v1"
+    private const val KEY_ACTIVE_FAMILY_MASK = "active_family_mask"
+    internal const val MASK_UNPROBED = -1
+
+    // Pre-parsed ARGB color constants (zero runtime Color.parseColor string parsing / allocations)
+    private const val COLOR_ROOM_ON_LIGHT = 0xFF0F172A.toInt()
+    private const val COLOR_ROOM_ON_DARK = 0xFFF4F7FC.toInt()
+    private const val COLOR_MUTED_LIGHT = 0xFF64748B.toInt()
+    private const val COLOR_MUTED_DARK = 0xFF94A3B8.toInt()
+    private const val COLOR_POWER_ICON_ON = 0xFF0B0E17.toInt()
+    private const val COLOR_ICON_OFF_LIGHT = 0xFF334155.toInt()
+    private const val COLOR_ICON_OFF_DARK = 0xFFCBD5E1.toInt()
+    private const val COLOR_WHITE = 0xFFFFFFFF.toInt()
+    private const val COLOR_SUBTITLE_ACTIVE = 0xFFFDE68A.toInt()
+    private const val COLOR_SUBTITLE_IDLE = 0xFFC4D0E2.toInt()
+    private const val COLOR_AMBIENT_CANDLE = 0xFFFB923C.toInt()
+    private const val COLOR_AMBIENT_WARM = 0xFFFBBF24.toInt()
+    private const val COLOR_AMBIENT_NEUTRAL = 0xFFFDE68A.toInt()
+    private const val COLOR_AMBIENT_COOL = 0xFF60A5FA.toInt()
 
     enum class ResponsiveBucket(val actionCount: Int) {
         MINI_2X1(1),          // Power only (1x1, 2x1)
@@ -39,6 +75,130 @@ object WickWidgetRenderer {
         DECK_4X4(11),         // Power + header -/+ + 8 photo cards 2x4 (4x4, 5x4+)
     }
 
+    internal data class WidgetRenderSignature(
+        val skyTheme: SkyTheme,
+        val displayPower: Boolean,
+        val displayBrightness: Int,
+        val displayKelvin: Int,
+        val displayRgb: Triple<Int, Int, Int>?,
+        val widgetLinkState: WidgetLinkState,
+        val roomName: String,
+        val activeSceneId: String?,
+        val widgetPlan: WidgetPlan,
+        val activePlaceId: String,
+        val isOffline: Boolean,
+    )
+
+    internal data class WidgetSnapshot(
+        val signature: WidgetRenderSignature,
+        val isLight: Boolean,
+        val displayPower: Boolean,
+        val displayBrightness: Int,
+        val displayKelvin: Int,
+        val displayRgb: Triple<Int, Int, Int>?,
+        val widgetLinkState: WidgetLinkState,
+        val roomName: String,
+        val activeSceneId: String?,
+        val curatedScenes: List<WidgetShortcut>,
+    ) {
+        companion object {
+            /**
+             * Single-pass O(D) projection of all widget-visible fields with zero intermediate
+             * `placeDevices`, `roomSummaries`, or `scopedRoomDevices` list allocations.
+             */
+            fun from(state: RoomState): WidgetSnapshot {
+                val activePlaceId = state.places.firstOrNull { it.id == state.activePlaceId }?.id
+                    ?: state.places.firstOrNull()?.id
+                    ?: PlaceItem.DEFAULT_ID
+
+                val selectedRoom = state.selectedRoom
+                val selectedDeviceId = state.selectedDeviceId
+
+                var firstPlaceRoom: String? = null
+                var hasScopedRoomDevice = false
+                var anyScopedRoomOn = false
+                var firstScopedRoomDevice: LightDevice? = null
+                var firstOnScopedRoomDevice: LightDevice? = null
+                var scopedDevice: LightDevice? = null
+
+                val devices = state.devices
+                for (i in devices.indices) {
+                    val d = devices[i]
+                    if (d.placeId != activePlaceId) continue
+                    val normalizedRoom = d.room.trim().ifBlank { "Bedroom" }
+                    if (firstPlaceRoom == null) {
+                        firstPlaceRoom = normalizedRoom
+                    }
+                    val inScopedRoom = selectedRoom == null || normalizedRoom.equals(selectedRoom, ignoreCase = true)
+                    if (!inScopedRoom) continue
+
+                    hasScopedRoomDevice = true
+                    if (d.isOn) {
+                        anyScopedRoomOn = true
+                        if (firstOnScopedRoomDevice == null) {
+                            firstOnScopedRoomDevice = d
+                        }
+                    }
+                    if (firstScopedRoomDevice == null) {
+                        firstScopedRoomDevice = d
+                    }
+                    if (selectedDeviceId != null && scopedDevice == null && d.id == selectedDeviceId) {
+                        scopedDevice = d
+                    }
+                }
+
+                val refDevice = scopedDevice ?: firstOnScopedRoomDevice ?: firstScopedRoomDevice
+                val displayPower = scopedDevice?.isOn ?: if (!hasScopedRoomDevice) state.power else anyScopedRoomOn
+                val displayBrightness = refDevice?.brightness ?: state.brightness
+                val displayKelvin = refDevice?.kelvin ?: state.kelvin
+                val displayRgb = when {
+                    scopedDevice != null -> scopedDevice.rgb
+                    selectedRoom != null && hasScopedRoomDevice -> refDevice?.rgb
+                    else -> refDevice?.rgb ?: state.activeRgb
+                }
+                val roomName = selectedRoom ?: firstPlaceRoom ?: "Bedroom"
+                val activeSceneId = state.activeScene?.id
+                val skyTheme = state.settings.skyTheme
+                val curatedScenes = resolveCuratedScenesPool(state.widgetPlan)
+
+                val signature = WidgetRenderSignature(
+                    skyTheme = skyTheme,
+                    displayPower = displayPower,
+                    displayBrightness = displayBrightness,
+                    displayKelvin = displayKelvin,
+                    displayRgb = displayRgb,
+                    widgetLinkState = state.widgetLinkState,
+                    roomName = roomName,
+                    activeSceneId = activeSceneId,
+                    widgetPlan = state.widgetPlan,
+                    activePlaceId = activePlaceId,
+                    isOffline = state.isOffline,
+                )
+
+                return WidgetSnapshot(
+                    signature = signature,
+                    isLight = skyTheme == SkyTheme.LIGHT,
+                    displayPower = displayPower,
+                    displayBrightness = displayBrightness,
+                    displayKelvin = displayKelvin,
+                    displayRgb = displayRgb,
+                    widgetLinkState = state.widgetLinkState,
+                    roomName = roomName,
+                    activeSceneId = activeSceneId,
+                    curatedScenes = curatedScenes,
+                )
+            }
+
+            private fun resolveCuratedScenesPool(plan: WidgetPlan): List<WidgetShortcut> {
+                if (plan.picks == WidgetShortcut.DefaultPicks) {
+                    return WidgetShortcut.CuratedSceneOrder
+                }
+                val userScenes = plan.picks.filter { it.scene != null }.distinct()
+                return userScenes + WidgetShortcut.CuratedSceneOrder.filterNot { it in userScenes }
+            }
+        }
+    }
+
     private data class PhotoSlot(
         val containerId: Int,
         val photoId: Int,
@@ -48,8 +208,50 @@ object WickWidgetRenderer {
         val subtitleId: Int? = null,
     )
 
+    private data class WidgetFamily(
+        val providerClass: Class<*>,
+        val size: WidgetSize,
+        val bit: Int,
+    )
+
+    private val widgetFamilies: List<WidgetFamily> = listOf(
+        WidgetFamily(WickStripWidgetProvider::class.java, WidgetSize.STRIP_4X1, 1 shl 0),
+        WidgetFamily(WickCompactWidgetProvider::class.java, WidgetSize.COMPACT_2X2, 1 shl 1),
+        WidgetFamily(WickCommandWidgetProvider::class.java, WidgetSize.COMMAND_4X2, 1 shl 2),
+        WidgetFamily(WickDeckWidgetProvider::class.java, WidgetSize.DECK_4X4, 1 shl 3),
+    )
+
+    private val photoSlotsWithSubtitle: List<PhotoSlot> = listOf(
+        PhotoSlot(R.id.wgt_slot_0, R.id.wgt_slot_0_photo, R.id.wgt_slot_0_scrim, R.id.wgt_slot_0_pip, R.id.wgt_slot_0_label, R.id.wgt_slot_0_sub),
+        PhotoSlot(R.id.wgt_slot_1, R.id.wgt_slot_1_photo, R.id.wgt_slot_1_scrim, R.id.wgt_slot_1_pip, R.id.wgt_slot_1_label, R.id.wgt_slot_1_sub),
+        PhotoSlot(R.id.wgt_slot_2, R.id.wgt_slot_2_photo, R.id.wgt_slot_2_scrim, R.id.wgt_slot_2_pip, R.id.wgt_slot_2_label, R.id.wgt_slot_2_sub),
+        PhotoSlot(R.id.wgt_slot_3, R.id.wgt_slot_3_photo, R.id.wgt_slot_3_scrim, R.id.wgt_slot_3_pip, R.id.wgt_slot_3_label, R.id.wgt_slot_3_sub),
+        PhotoSlot(R.id.wgt_slot_4, R.id.wgt_slot_4_photo, R.id.wgt_slot_4_scrim, R.id.wgt_slot_4_pip, R.id.wgt_slot_4_label, R.id.wgt_slot_4_sub),
+        PhotoSlot(R.id.wgt_slot_5, R.id.wgt_slot_5_photo, R.id.wgt_slot_5_scrim, R.id.wgt_slot_5_pip, R.id.wgt_slot_5_label, R.id.wgt_slot_5_sub),
+        PhotoSlot(R.id.wgt_slot_6, R.id.wgt_slot_6_photo, R.id.wgt_slot_6_scrim, R.id.wgt_slot_6_pip, R.id.wgt_slot_6_label, R.id.wgt_slot_6_sub),
+        PhotoSlot(R.id.wgt_slot_7, R.id.wgt_slot_7_photo, R.id.wgt_slot_7_scrim, R.id.wgt_slot_7_pip, R.id.wgt_slot_7_label, R.id.wgt_slot_7_sub),
+    )
+
+    private val photoSlotsCompact: List<PhotoSlot> = listOf(
+        PhotoSlot(R.id.wgt_slot_0, R.id.wgt_slot_0_photo, R.id.wgt_slot_0_scrim, R.id.wgt_slot_0_pip, R.id.wgt_slot_0_label, null),
+        PhotoSlot(R.id.wgt_slot_1, R.id.wgt_slot_1_photo, R.id.wgt_slot_1_scrim, R.id.wgt_slot_1_pip, R.id.wgt_slot_1_label, null),
+        PhotoSlot(R.id.wgt_slot_2, R.id.wgt_slot_2_photo, R.id.wgt_slot_2_scrim, R.id.wgt_slot_2_pip, R.id.wgt_slot_2_label, null),
+        PhotoSlot(R.id.wgt_slot_3, R.id.wgt_slot_3_photo, R.id.wgt_slot_3_scrim, R.id.wgt_slot_3_pip, R.id.wgt_slot_3_label, null),
+        PhotoSlot(R.id.wgt_slot_4, R.id.wgt_slot_4_photo, R.id.wgt_slot_4_scrim, R.id.wgt_slot_4_pip, R.id.wgt_slot_4_label, null),
+        PhotoSlot(R.id.wgt_slot_5, R.id.wgt_slot_5_photo, R.id.wgt_slot_5_scrim, R.id.wgt_slot_5_pip, R.id.wgt_slot_5_label, null),
+        PhotoSlot(R.id.wgt_slot_6, R.id.wgt_slot_6_photo, R.id.wgt_slot_6_scrim, R.id.wgt_slot_6_pip, R.id.wgt_slot_6_label, null),
+        PhotoSlot(R.id.wgt_slot_7, R.id.wgt_slot_7_photo, R.id.wgt_slot_7_scrim, R.id.wgt_slot_7_pip, R.id.wgt_slot_7_label, null),
+    )
+
     private val openAppIntentCache = ConcurrentHashMap<Int, PendingIntent>()
     private val actionIntentCache = ConcurrentHashMap<Int, Pair<String, PendingIntent>>()
+    private val presenceLock = Any()
+
+    @Volatile
+    private var cachedActiveFamilyMask: Int = MASK_UNPROBED
+
+    @Volatile
+    private var lastRenderedSignature: WidgetRenderSignature? = null
 
     private val sizeBreakpoints: List<Pair<Pair<Float, Float>, ResponsiveBucket>> = listOf(
         (110f to 56f) to ResponsiveBucket.MINI_2X1,
@@ -61,6 +263,116 @@ object WickWidgetRenderer {
         (220f to 280f) to ResponsiveBucket.DECK_4X3,
         (220f to 410f) to ResponsiveBucket.DECK_4X4,
     )
+
+    private fun familyBit(size: WidgetSize): Int = when (size) {
+        WidgetSize.STRIP_4X1 -> 1 shl 0
+        WidgetSize.COMPACT_2X2 -> 1 shl 1
+        WidgetSize.COMMAND_4X2 -> 1 shl 2
+        WidgetSize.DECK_4X4 -> 1 shl 3
+    }
+
+    internal fun resetCacheForTests() {
+        synchronized(presenceLock) {
+            cachedActiveFamilyMask = MASK_UNPROBED
+            lastRenderedSignature = null
+        }
+        openAppIntentCache.clear()
+        actionIntentCache.clear()
+    }
+
+    fun markFamilyEnabled(context: Context, size: WidgetSize) {
+        val store = AndroidWidgetPresenceStore(context.applicationContext ?: context)
+        markFamilyEnabledWithStore(store, size)
+    }
+
+    internal fun markFamilyEnabledWithStore(store: WidgetPresenceStore, size: WidgetSize) {
+        synchronized(presenceLock) {
+            val current = resolveMaskLocked(store)
+            val bit = familyBit(size)
+            if (current != MASK_UNPROBED) {
+                val next = current or bit
+                if (next != current) {
+                    cachedActiveFamilyMask = next
+                    store.saveActiveFamilyMask(next)
+                }
+            }
+        }
+    }
+
+    fun markFamilyHasWidgets(context: Context, size: WidgetSize, hasWidgets: Boolean) {
+        val store = AndroidWidgetPresenceStore(context.applicationContext ?: context)
+        markFamilyHasWidgetsWithStore(store, size, hasWidgets)
+    }
+
+    internal fun markFamilyHasWidgetsWithStore(store: WidgetPresenceStore, size: WidgetSize, hasWidgets: Boolean) {
+        synchronized(presenceLock) {
+            val current = resolveMaskLocked(store)
+            val bit = familyBit(size)
+            if (current != MASK_UNPROBED) {
+                val next = if (hasWidgets) current or bit else current and bit.inv()
+                if (next != current) {
+                    cachedActiveFamilyMask = next
+                    store.saveActiveFamilyMask(next)
+                }
+            } else if (!hasWidgets) {
+                // Keep unprobed so other families are still discovered on next probe
+                return
+            }
+        }
+    }
+
+    fun markFamilyDisabled(context: Context, size: WidgetSize) {
+        val appCtx = context.applicationContext ?: context
+        val store = AndroidWidgetPresenceStore(appCtx)
+        val adapter = AndroidWidgetManagerAdapter(appCtx, AppWidgetManager.getInstance(appCtx))
+        markFamilyDisabledWithStore(adapter, store, size)
+    }
+
+    internal fun markFamilyDisabledWithStore(
+        adapter: WidgetManagerAdapter,
+        store: WidgetPresenceStore,
+        size: WidgetSize,
+    ) {
+        synchronized(presenceLock) {
+            val current = resolveMaskLocked(store)
+            val bit = familyBit(size)
+            val next = if (current != MASK_UNPROBED) {
+                current and bit.inv()
+            } else {
+                var probed = 0
+                widgetFamilies.forEach { family ->
+                    if (family.size != size && adapter.getAppWidgetIds(family.providerClass).isNotEmpty()) {
+                        probed = probed or family.bit
+                    }
+                }
+                probed
+            }
+            cachedActiveFamilyMask = next
+            store.saveActiveFamilyMask(next)
+            if (next == 0) {
+                lastRenderedSignature = null
+            }
+        }
+    }
+
+    fun onFamilyWidgetsDeleted(context: Context, providerClass: Class<*>, size: WidgetSize) {
+        val appCtx = context.applicationContext ?: context
+        val manager = AppWidgetManager.getInstance(appCtx)
+        val remaining = manager.getAppWidgetIds(ComponentName(appCtx, providerClass))
+        if (remaining.isEmpty()) {
+            markFamilyDisabled(appCtx, size)
+        }
+    }
+
+    private fun resolveMaskLocked(store: WidgetPresenceStore): Int {
+        val mem = cachedActiveFamilyMask
+        if (mem != MASK_UNPROBED) return mem
+        val persisted = store.loadActiveFamilyMask()
+        if (persisted != MASK_UNPROBED) {
+            cachedActiveFamilyMask = persisted
+        }
+        return persisted
+    }
 
     /** Pure breakpoint resolver for any launcher width x height in dp. */
     fun resolveResponsiveBucket(
@@ -108,12 +420,69 @@ object WickWidgetRenderer {
         }.second
     }
 
-    fun updateAllWidgets(context: Context, state: RoomState) {
-        val manager = AppWidgetManager.getInstance(context)
-        updateFamily(context, manager, WickStripWidgetProvider::class.java, WidgetSize.STRIP_4X1, state)
-        updateFamily(context, manager, WickCompactWidgetProvider::class.java, WidgetSize.COMPACT_2X2, state)
-        updateFamily(context, manager, WickCommandWidgetProvider::class.java, WidgetSize.COMMAND_4X2, state)
-        updateFamily(context, manager, WickDeckWidgetProvider::class.java, WidgetSize.DECK_4X4, state)
+    @JvmOverloads
+    fun updateAllWidgets(context: Context, state: RoomState, force: Boolean = false) {
+        val appCtx = context.applicationContext ?: context
+        val manager = AppWidgetManager.getInstance(appCtx)
+        updateAllWidgetsInternal(
+            context = appCtx,
+            adapter = AndroidWidgetManagerAdapter(appCtx, manager),
+            presenceStore = AndroidWidgetPresenceStore(appCtx),
+            state = state,
+            force = force,
+        )
+    }
+
+    internal fun updateAllWidgetsInternal(
+        context: Context,
+        adapter: WidgetManagerAdapter,
+        presenceStore: WidgetPresenceStore,
+        state: RoomState,
+        force: Boolean = false,
+    ): Int {
+        val currentMask = synchronized(presenceLock) { resolveMaskLocked(presenceStore) }
+        if (!force && currentMask == 0) {
+            return 0
+        }
+
+        val snapshot = WidgetSnapshot.from(state)
+        if (!force && currentMask != MASK_UNPROBED && snapshot.signature == lastRenderedSignature) {
+            return 0
+        }
+
+        var updatedMask = if (currentMask == MASK_UNPROBED) 0 else currentMask
+        var updatedCount = 0
+
+        widgetFamilies.forEach { family ->
+            if (!force && currentMask != MASK_UNPROBED && (currentMask and family.bit) == 0) {
+                return@forEach
+            }
+            val ids = adapter.getAppWidgetIds(family.providerClass)
+            if (ids.isEmpty()) {
+                updatedMask = updatedMask and family.bit.inv()
+                return@forEach
+            }
+            updatedMask = updatedMask or family.bit
+            ids.forEach { id ->
+                val options = adapter.getAppWidgetOptions(id)
+                val views = buildResponsiveViews(context, options, family.size, snapshot)
+                adapter.updateAppWidget(id, views)
+                updatedCount++
+            }
+        }
+
+        synchronized(presenceLock) {
+            if (updatedMask != currentMask) {
+                cachedActiveFamilyMask = updatedMask
+                presenceStore.saveActiveFamilyMask(updatedMask)
+            }
+            if (updatedCount > 0 || updatedMask > 0) {
+                lastRenderedSignature = snapshot.signature
+            } else {
+                lastRenderedSignature = null
+            }
+        }
+        return updatedCount
     }
 
     fun updateFamily(
@@ -125,9 +494,10 @@ object WickWidgetRenderer {
     ) {
         val ids = manager.getAppWidgetIds(ComponentName(context, providerClass))
         if (ids.isEmpty()) return
+        val snapshot = WidgetSnapshot.from(state)
         ids.forEach { id ->
             val options = manager.getAppWidgetOptions(id)
-            updateWidgetInstance(context, manager, id, options, size, state)
+            updateWidgetInstance(context, manager, id, options, size, snapshot)
         }
     }
 
@@ -139,7 +509,19 @@ object WickWidgetRenderer {
         fallbackSize: WidgetSize,
         state: RoomState,
     ) {
-        val views = buildResponsiveViews(context, options, fallbackSize, state)
+        val snapshot = WidgetSnapshot.from(state)
+        updateWidgetInstance(context, manager, appWidgetId, options, fallbackSize, snapshot)
+    }
+
+    internal fun updateWidgetInstance(
+        context: Context,
+        manager: AppWidgetManager,
+        appWidgetId: Int,
+        options: Bundle?,
+        fallbackSize: WidgetSize,
+        snapshot: WidgetSnapshot,
+    ) {
+        val views = buildResponsiveViews(context, options, fallbackSize, snapshot)
         manager.updateAppWidget(appWidgetId, views)
     }
 
@@ -148,6 +530,13 @@ object WickWidgetRenderer {
         options: Bundle?,
         fallbackSize: WidgetSize,
         state: RoomState,
+    ): RemoteViews = buildResponsiveViews(context, options, fallbackSize, WidgetSnapshot.from(state))
+
+    internal fun buildResponsiveViews(
+        context: Context,
+        options: Bundle?,
+        fallbackSize: WidgetSize,
+        snapshot: WidgetSnapshot,
     ): RemoteViews {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             @Suppress("DEPRECATION")
@@ -160,9 +549,9 @@ object WickWidgetRenderer {
                 val mapped = reportedSizes.map { sz -> sz to resolveExactBucket(sz.width, sz.height, fallbackSize) }
                 val distinctBuckets = mapped.map { it.second }.distinct()
                 if (distinctBuckets.size == 1) {
-                    return buildViewsForBucket(context, distinctBuckets.first(), state)
+                    return buildViewsForBucket(context, distinctBuckets.first(), snapshot)
                 }
-                val builtByBucket = distinctBuckets.associateWith { b -> buildViewsForBucket(context, b, state) }
+                val builtByBucket = distinctBuckets.associateWith { b -> buildViewsForBucket(context, b, snapshot) }
                 val sizeMap = linkedMapOf<SizeF, RemoteViews>()
                 mapped.forEach { (sz, b) -> sizeMap[sz] = builtByBucket.getValue(b) }
                 return RemoteViews(sizeMap)
@@ -172,15 +561,22 @@ object WickWidgetRenderer {
         val minW = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0) ?: 0
         val minH = options?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0) ?: 0
         val bucket = resolveExactBucket(minW.toFloat(), minH.toFloat(), fallbackSize)
-        return buildViewsForBucket(context, bucket, state)
+        return buildViewsForBucket(context, bucket, snapshot)
     }
 
     fun buildViews(context: Context, size: WidgetSize, state: RoomState): RemoteViews {
         val bucket = resolveResponsiveBucket(0, 0, size)
-        return buildViewsForBucket(context, bucket, state)
+        return buildViewsForBucket(context, bucket, WidgetSnapshot.from(state))
     }
 
-    fun buildViewsForBucket(context: Context, bucket: ResponsiveBucket, state: RoomState): RemoteViews {
+    fun buildViewsForBucket(context: Context, bucket: ResponsiveBucket, state: RoomState): RemoteViews =
+        buildViewsForBucket(context, bucket, WidgetSnapshot.from(state))
+
+    internal fun buildViewsForBucket(
+        context: Context,
+        bucket: ResponsiveBucket,
+        snapshot: WidgetSnapshot,
+    ): RemoteViews {
         val layoutId = when (bucket) {
             ResponsiveBucket.MINI_2X1 -> R.layout.widget_2x1
             ResponsiveBucket.STRIP_4X1 -> R.layout.widget_4x1
@@ -192,11 +588,11 @@ object WickWidgetRenderer {
             ResponsiveBucket.DECK_4X4 -> R.layout.widget_4x4
         }
         val rv = RemoteViews(context.packageName, layoutId)
-        val isLight = state.settings.skyTheme == SkyTheme.LIGHT
-        val isPowerOn = state.displayPower
-        val brightness = state.displayBrightness
-        val kelvin = state.displayKelvin
-        val rgb = state.displayRgb
+        val isLight = snapshot.isLight
+        val isPowerOn = snapshot.displayPower
+        val brightness = snapshot.displayBrightness
+        val kelvin = snapshot.displayKelvin
+        val rgb = snapshot.displayRgb
 
         rv.setInt(
             R.id.wgt_root,
@@ -213,27 +609,29 @@ object WickWidgetRenderer {
             rv.setViewVisibility(R.id.wgt_ambient_glow, View.GONE)
         }
 
-        val openAppIntent = openAppIntentCache.computeIfAbsent(bucket.ordinal) {
-            val appCtx = context.applicationContext
+        val openAppIntent = openAppIntentCache[bucket.ordinal] ?: run {
+            val appCtx = context.applicationContext ?: context
             PendingIntent.getActivity(
                 appCtx,
                 900 + bucket.ordinal,
                 Intent(appCtx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
+            )?.also { openAppIntentCache[bucket.ordinal] = it }
         }
-        rv.setOnClickPendingIntent(R.id.wgt_header_tap, openAppIntent)
+        if (openAppIntent != null) {
+            rv.setOnClickPendingIntent(R.id.wgt_header_tap, openAppIntent)
+        }
 
         // Kelvin or active RGB orb
         if (isPowerOn && rgb != null) {
             rv.setImageViewResource(R.id.wgt_orb, R.drawable.bg_wgt_orb_rgb)
-            rv.setInt(R.id.wgt_orb, "setColorFilter", Color.rgb(rgb.first, rgb.second, rgb.third))
+            rv.setInt(R.id.wgt_orb, "setColorFilter", packRgb(rgb.first, rgb.second, rgb.third))
         } else {
             rv.setImageViewResource(R.id.wgt_orb, orbDrawable(isPowerOn, kelvin))
             rv.setInt(R.id.wgt_orb, "setColorFilter", 0)
         }
 
-        val dotDrawable = when (state.widgetLinkState) {
+        val dotDrawable = when (snapshot.widgetLinkState) {
             WidgetLinkState.SYNCED -> R.drawable.bg_wgt_dot_mint
             WidgetLinkState.SENDING -> R.drawable.bg_wgt_dot_amber
             WidgetLinkState.OFFLINE -> R.drawable.bg_wgt_dot_tomato
@@ -247,24 +645,23 @@ object WickWidgetRenderer {
         rv.setTextViewText(R.id.wgt_room, if (isPowerOn) "$brightness%" else "Off")
         rv.setTextColor(
             R.id.wgt_room,
-            Color.parseColor(
-                when {
-                    isPowerOn && isLight -> "#0F172A"
-                    isPowerOn -> "#F4F7FC"
-                    isLight -> "#64748B"
-                    else -> "#94A3B8"
-                },
-            ),
+            when {
+                isPowerOn && isLight -> COLOR_ROOM_ON_LIGHT
+                isPowerOn -> COLOR_ROOM_ON_DARK
+                isLight -> COLOR_MUTED_LIGHT
+                else -> COLOR_MUTED_DARK
+            },
         )
+        val roomName = snapshot.roomName
         val subtitle = when {
-            state.widgetLinkState == WidgetLinkState.OFFLINE -> "${state.roomName} (Offline)"
-            isNarrow -> state.roomName
-            isPowerOn && rgb != null -> "${state.roomName}, Color"
-            isPowerOn -> "${state.roomName}, $kelvin K"
-            else -> "${state.roomName}, tap to wake"
+            snapshot.widgetLinkState == WidgetLinkState.OFFLINE -> "$roomName (Offline)"
+            isNarrow -> roomName
+            isPowerOn && rgb != null -> "$roomName, Color"
+            isPowerOn -> "$roomName, $kelvin K"
+            else -> "$roomName, tap to wake"
         }
         rv.setTextViewText(R.id.wgt_meta, subtitle)
-        rv.setTextColor(R.id.wgt_meta, Color.parseColor(if (isLight) "#64748B" else "#94A3B8"))
+        rv.setTextColor(R.id.wgt_meta, if (isLight) COLOR_MUTED_LIGHT else COLOR_MUTED_DARK)
 
         // Hero Power Toggle Button
         rv.setInt(
@@ -279,18 +676,15 @@ object WickWidgetRenderer {
         rv.setInt(
             R.id.wgt_btn_power,
             "setColorFilter",
-            Color.parseColor(
-                when {
-                    isPowerOn -> "#0B0E17"
-                    isLight -> "#334155"
-                    else -> "#CBD5E1"
-                },
-            ),
+            when {
+                isPowerOn -> COLOR_POWER_ICON_ON
+                isLight -> COLOR_ICON_OFF_LIGHT
+                else -> COLOR_ICON_OFF_DARK
+            },
         )
-        rv.setOnClickPendingIntent(
-            R.id.wgt_btn_power,
-            actionPendingIntent(context, 100 + bucket.ordinal * 20, "power", null),
-        )
+        actionPendingIntent(context, 100 + bucket.ordinal * 20, "power", null)?.let { pi ->
+            rv.setOnClickPendingIntent(R.id.wgt_btn_power, pi)
+        }
 
         when (bucket) {
             ResponsiveBucket.MINI_2X1 -> {
@@ -301,113 +695,78 @@ object WickWidgetRenderer {
             }
             ResponsiveBucket.COMPACT_2X2 -> {
                 bindDimmerPair(context, rv, isLight, circular = false, reqBase = 310)
-                val scenes = resolveCuratedScenes(state, 2)
                 bindPhotoSlots(
                     context = context,
                     rv = rv,
-                    slots = buildSlotBindings(2, hasSubtitle = false),
-                    shortcuts = scenes,
-                    state = state,
+                    slots = photoSlotsCompact,
+                    slotCount = 2,
+                    snapshot = snapshot,
                     baseReqCode = 300,
                     compact = true,
                 )
             }
             ResponsiveBucket.COMMAND_4X2 -> {
                 bindDimmerPair(context, rv, isLight, circular = true, reqBase = 410)
-                val scenes = resolveCuratedScenes(state, 3)
                 bindPhotoSlots(
                     context = context,
                     rv = rv,
-                    slots = buildSlotBindings(3, hasSubtitle = true),
-                    shortcuts = scenes,
-                    state = state,
+                    slots = photoSlotsWithSubtitle,
+                    slotCount = 3,
+                    snapshot = snapshot,
                     baseReqCode = 400,
                     compact = false,
                 )
             }
             ResponsiveBucket.COMMAND_4X2_TALL -> {
                 bindDimmerPair(context, rv, isLight, circular = true, reqBase = 460)
-                val scenes = resolveCuratedScenes(state, 4)
                 bindPhotoSlots(
                     context = context,
                     rv = rv,
-                    slots = buildSlotBindings(4, hasSubtitle = true),
-                    shortcuts = scenes,
-                    state = state,
+                    slots = photoSlotsWithSubtitle,
+                    slotCount = 4,
+                    snapshot = snapshot,
                     baseReqCode = 450,
                     compact = false,
                 )
             }
             ResponsiveBucket.TALL_2X3 -> {
                 bindDimmerPair(context, rv, isLight, circular = false, reqBase = 510)
-                val scenes = resolveCuratedScenes(state, 4)
                 bindPhotoSlots(
                     context = context,
                     rv = rv,
-                    slots = buildSlotBindings(4, hasSubtitle = false),
-                    shortcuts = scenes,
-                    state = state,
+                    slots = photoSlotsCompact,
+                    slotCount = 4,
+                    snapshot = snapshot,
                     baseReqCode = 500,
                     compact = true,
                 )
             }
             ResponsiveBucket.DECK_4X3 -> {
                 bindDimmerPair(context, rv, isLight, circular = true, reqBase = 560)
-                val scenes = resolveCuratedScenes(state, 6)
                 bindPhotoSlots(
                     context = context,
                     rv = rv,
-                    slots = buildSlotBindings(6, hasSubtitle = true),
-                    shortcuts = scenes,
-                    state = state,
+                    slots = photoSlotsWithSubtitle,
+                    slotCount = 6,
+                    snapshot = snapshot,
                     baseReqCode = 550,
                     compact = false,
                 )
             }
             ResponsiveBucket.DECK_4X4 -> {
                 bindDimmerPair(context, rv, isLight, circular = true, reqBase = 620)
-                val scenes = resolveCuratedScenes(state, 8)
                 bindPhotoSlots(
                     context = context,
                     rv = rv,
-                    slots = buildSlotBindings(8, hasSubtitle = true),
-                    shortcuts = scenes,
-                    state = state,
+                    slots = photoSlotsWithSubtitle,
+                    slotCount = 8,
+                    snapshot = snapshot,
                     baseReqCode = 600,
                     compact = false,
                 )
             }
         }
         return rv
-    }
-
-    private fun buildSlotBindings(count: Int, hasSubtitle: Boolean): List<PhotoSlot> {
-        val all = listOf(
-            PhotoSlot(R.id.wgt_slot_0, R.id.wgt_slot_0_photo, R.id.wgt_slot_0_scrim, R.id.wgt_slot_0_pip, R.id.wgt_slot_0_label, if (hasSubtitle) R.id.wgt_slot_0_sub else null),
-            PhotoSlot(R.id.wgt_slot_1, R.id.wgt_slot_1_photo, R.id.wgt_slot_1_scrim, R.id.wgt_slot_1_pip, R.id.wgt_slot_1_label, if (hasSubtitle) R.id.wgt_slot_1_sub else null),
-            PhotoSlot(R.id.wgt_slot_2, R.id.wgt_slot_2_photo, R.id.wgt_slot_2_scrim, R.id.wgt_slot_2_pip, R.id.wgt_slot_2_label, if (hasSubtitle) R.id.wgt_slot_2_sub else null),
-            PhotoSlot(R.id.wgt_slot_3, R.id.wgt_slot_3_photo, R.id.wgt_slot_3_scrim, R.id.wgt_slot_3_pip, R.id.wgt_slot_3_label, if (hasSubtitle) R.id.wgt_slot_3_sub else null),
-            PhotoSlot(R.id.wgt_slot_4, R.id.wgt_slot_4_photo, R.id.wgt_slot_4_scrim, R.id.wgt_slot_4_pip, R.id.wgt_slot_4_label, if (hasSubtitle) R.id.wgt_slot_4_sub else null),
-            PhotoSlot(R.id.wgt_slot_5, R.id.wgt_slot_5_photo, R.id.wgt_slot_5_scrim, R.id.wgt_slot_5_pip, R.id.wgt_slot_5_label, if (hasSubtitle) R.id.wgt_slot_5_sub else null),
-            PhotoSlot(R.id.wgt_slot_6, R.id.wgt_slot_6_photo, R.id.wgt_slot_6_scrim, R.id.wgt_slot_6_pip, R.id.wgt_slot_6_label, if (hasSubtitle) R.id.wgt_slot_6_sub else null),
-            PhotoSlot(R.id.wgt_slot_7, R.id.wgt_slot_7_photo, R.id.wgt_slot_7_scrim, R.id.wgt_slot_7_pip, R.id.wgt_slot_7_label, if (hasSubtitle) R.id.wgt_slot_7_sub else null),
-        )
-        return all.take(count)
-    }
-
-    /**
-     * Curated scene ordering matching Wicklux Home QUICK PRESETS (Wake Up, Cozy, Bedtime, Bright,
-     * Focus, Evening, Movie, Night) unless the user customized their widget plan picks.
-     */
-    private fun resolveCuratedScenes(state: RoomState, count: Int): List<WidgetShortcut> {
-        val isCustom = state.widgetPlan.picks != WidgetShortcut.DefaultPicks
-        val pool = if (isCustom) {
-            val userScenes = state.widgetPlan.picks.filter { it.scene != null }.distinct()
-            userScenes + WidgetShortcut.CuratedSceneOrder.filterNot { it in userScenes }
-        } else {
-            WidgetShortcut.CuratedSceneOrder
-        }
-        return pool.take(count)
     }
 
     private fun bindDimmerPair(
@@ -424,28 +783,37 @@ object WickWidgetRenderer {
             else -> R.drawable.bg_wgt_tile_neutral
         }
         // Subtle secondary ink so Power stays the unmistakable primary action
-        val tint = Color.parseColor(if (isLight) "#334155" else "#CBD5E1")
+        val tint = if (isLight) COLOR_ICON_OFF_LIGHT else COLOR_ICON_OFF_DARK
         rv.setInt(R.id.wgt_btn_dim, "setBackgroundResource", bg)
         rv.setInt(R.id.wgt_btn_bright, "setBackgroundResource", bg)
         rv.setInt(R.id.wgt_btn_dim, "setColorFilter", tint)
         rv.setInt(R.id.wgt_btn_bright, "setColorFilter", tint)
-        rv.setOnClickPendingIntent(R.id.wgt_btn_dim, actionPendingIntent(context, reqBase + 1, "nudge", "-15"))
-        rv.setOnClickPendingIntent(R.id.wgt_btn_bright, actionPendingIntent(context, reqBase + 2, "nudge", "15"))
+        actionPendingIntent(context, reqBase + 1, "nudge", "-15")?.let { pi ->
+            rv.setOnClickPendingIntent(R.id.wgt_btn_dim, pi)
+        }
+        actionPendingIntent(context, reqBase + 2, "nudge", "15")?.let { pi ->
+            rv.setOnClickPendingIntent(R.id.wgt_btn_bright, pi)
+        }
     }
 
     private fun bindPhotoSlots(
         context: Context,
         rv: RemoteViews,
         slots: List<PhotoSlot>,
-        shortcuts: List<WidgetShortcut>,
-        state: RoomState,
+        slotCount: Int,
+        snapshot: WidgetSnapshot,
         baseReqCode: Int,
         compact: Boolean,
     ) {
-        slots.forEachIndexed { idx, slot ->
+        val shortcuts = snapshot.curatedScenes
+        val isPowerOn = snapshot.displayPower
+        val activeSceneId = snapshot.activeSceneId
+
+        for (idx in 0 until slotCount) {
+            val slot = slots[idx]
             val shortcut = shortcuts[idx]
             val scene = shortcut.scene
-            val active = scene != null && state.displayPower && state.activeScene == scene
+            val active = scene != null && isPowerOn && activeSceneId == scene.id
 
             rv.setImageViewResource(slot.photoId, shortcutPhoto(shortcut))
             rv.setImageViewResource(
@@ -455,7 +823,7 @@ object WickWidgetRenderer {
             rv.setViewVisibility(slot.pipId, if (active) View.VISIBLE else View.GONE)
 
             rv.setTextViewText(slot.labelId, if (compact) shortcut.compactLabel else shortcut.label)
-            rv.setTextColor(slot.labelId, Color.parseColor("#FFFFFF"))
+            rv.setTextColor(slot.labelId, COLOR_WHITE)
             rv.setContentDescription(slot.containerId, shortcut.label)
 
             if (slot.subtitleId != null) {
@@ -464,15 +832,14 @@ object WickWidgetRenderer {
                 rv.setTextViewText(slot.subtitleId, sub)
                 rv.setTextColor(
                     slot.subtitleId,
-                    Color.parseColor(if (active) "#FDE68A" else "#C4D0E2"),
+                    if (active) COLOR_SUBTITLE_ACTIVE else COLOR_SUBTITLE_IDLE,
                 )
             }
 
             val payload = scene?.id ?: shortcut.brightnessDelta?.toString()
-            rv.setOnClickPendingIntent(
-                slot.containerId,
-                actionPendingIntent(context, baseReqCode + idx, "scene", payload),
-            )
+            actionPendingIntent(context, baseReqCode + idx, "scene", payload)?.let { pi ->
+                rv.setOnClickPendingIntent(slot.containerId, pi)
+            }
         }
     }
 
@@ -488,15 +855,18 @@ object WickWidgetRenderer {
         else -> R.drawable.bg_preset_cozy
     }
 
+    private fun packRgb(r: Int, g: Int, b: Int): Int =
+        (0xFF shl 24) or ((r.coerceIn(0, 255)) shl 16) or ((g.coerceIn(0, 255)) shl 8) or b.coerceIn(0, 255)
+
     private fun liveAmbientColor(kelvin: Int, rgb: Triple<Int, Int, Int>?): Int {
         if (rgb != null) {
-            return Color.rgb(rgb.first.coerceIn(0, 255), rgb.second.coerceIn(0, 255), rgb.third.coerceIn(0, 255))
+            return packRgb(rgb.first, rgb.second, rgb.third)
         }
         return when {
-            kelvin <= 2300 -> Color.parseColor("#FB923C")
-            kelvin <= 3200 -> Color.parseColor("#FBBF24")
-            kelvin <= 4200 -> Color.parseColor("#FDE68A")
-            else -> Color.parseColor("#60A5FA")
+            kelvin <= 2300 -> COLOR_AMBIENT_CANDLE
+            kelvin <= 3200 -> COLOR_AMBIENT_WARM
+            kelvin <= 4200 -> COLOR_AMBIENT_NEUTRAL
+            else -> COLOR_AMBIENT_COOL
         }
     }
 
@@ -515,12 +885,12 @@ object WickWidgetRenderer {
         requestCode: Int,
         kind: String,
         payload: String?,
-    ): PendingIntent {
+    ): PendingIntent? {
         val signature = "$kind|${payload.orEmpty()}"
         actionIntentCache[requestCode]?.let { (cachedSig, cachedPi) ->
             if (cachedSig == signature) return cachedPi
         }
-        val appCtx = context.applicationContext
+        val appCtx = context.applicationContext ?: context
         val intent = Intent(appCtx, WickWidgetReceiver::class.java).apply {
             action = WickWidgetReceiver.ACTION_WIDGET_COMMAND
             addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
@@ -532,8 +902,33 @@ object WickWidgetRenderer {
             requestCode,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        ) ?: return null
         actionIntentCache[requestCode] = signature to fresh
         return fresh
+    }
+
+    private class AndroidWidgetManagerAdapter(
+        private val context: Context,
+        private val manager: AppWidgetManager,
+    ) : WidgetManagerAdapter {
+        override fun getAppWidgetIds(providerClass: Class<*>): IntArray =
+            manager.getAppWidgetIds(ComponentName(context, providerClass))
+
+        override fun getAppWidgetOptions(appWidgetId: Int): Bundle? =
+            manager.getAppWidgetOptions(appWidgetId)
+
+        override fun updateAppWidget(appWidgetId: Int, views: RemoteViews) {
+            manager.updateAppWidget(appWidgetId, views)
+        }
+    }
+
+    private class AndroidWidgetPresenceStore(context: Context) : WidgetPresenceStore {
+        private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+        override fun loadActiveFamilyMask(): Int = prefs.getInt(KEY_ACTIVE_FAMILY_MASK, MASK_UNPROBED)
+
+        override fun saveActiveFamilyMask(mask: Int) {
+            prefs.edit().putInt(KEY_ACTIVE_FAMILY_MASK, mask).apply()
+        }
     }
 }

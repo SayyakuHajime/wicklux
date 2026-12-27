@@ -1,7 +1,9 @@
 package dev.wick.app.data
 
 import android.content.Context
+import dev.wick.app.domain.CommandResult
 import dev.wick.app.domain.CustomMood
+import dev.wick.app.domain.LightAdapter
 import dev.wick.app.domain.LightCommand
 import dev.wick.app.domain.LightDevice
 import dev.wick.app.domain.MotionPreset
@@ -15,10 +17,13 @@ import dev.wick.app.domain.WidgetLinkState
 import dev.wick.app.domain.WidgetShortcut
 import dev.wick.app.domain.WidgetSize
 import dev.wick.app.protocol.AndroidLanNetworkProvider
+import dev.wick.app.protocol.LanNetworkProvider
 import dev.wick.app.protocol.TuyaLanAdapter
 import dev.wick.app.protocol.WizUdpAdapter
 import dev.wick.app.scheduler.RoutineScheduler
 import dev.wick.app.widget.WickWidgetRenderer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,8 +37,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -41,13 +49,40 @@ import java.util.concurrent.atomic.AtomicLong
  * multi-place / multi-room / per-device scoping, RGB/dynamic modes, sleep fade timers,
  * routine alarms, and direct widget updates.
  */
-class WickRepository(private val context: Context) {
-    private val appContext = context.applicationContext
-    private val store = SettingsStore(appContext)
-    private val lanNetworkProvider = AndroidLanNetworkProvider(appContext)
-    private val wizAdapter = WizUdpAdapter(networkProvider = lanNetworkProvider)
-    private val tuyaAdapter = TuyaLanAdapter(networkProvider = lanNetworkProvider)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+class WickRepository internal constructor(
+    private val appContext: Context,
+    private val store: StatePersistence,
+    private val lanNetworkProvider: LanNetworkProvider,
+    private val wizAdapter: LightAdapter,
+    private val tuyaAdapter: LightAdapter,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val widgetUpdater: (RoomState) -> Unit = { WickWidgetRenderer.updateAllWidgets(appContext, it) },
+    private val routineSyncOne: (RoutineItem, List<RoutineItem>) -> Unit = { routine, all ->
+        RoutineScheduler.syncOne(appContext, routine, allRoutinesForFingerprint = all)
+    },
+    private val routineCancel: (RoutineItem, List<RoutineItem>) -> Unit = { routine, all ->
+        RoutineScheduler.cancel(appContext, routine, allRoutinesForFingerprint = all)
+    },
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val widgetStragglerGraceMs: Long = WIDGET_STRAGGLER_GRACE_MS,
+) {
+    private constructor(
+        appContext: Context,
+        lanNetworkProvider: AndroidLanNetworkProvider,
+    ) : this(
+        appContext = appContext,
+        store = SettingsStore(appContext),
+        lanNetworkProvider = lanNetworkProvider,
+        wizAdapter = WizUdpAdapter(networkProvider = lanNetworkProvider),
+        tuyaAdapter = TuyaLanAdapter(networkProvider = lanNetworkProvider),
+    )
+
+    constructor(context: Context) : this(
+        appContext = context.applicationContext,
+        lanNetworkProvider = AndroidLanNetworkProvider(context.applicationContext),
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     private val _state = MutableStateFlow(store.load())
     val state: StateFlow<RoomState> = _state.asStateFlow()
@@ -63,6 +98,16 @@ class WickRepository(private val context: Context) {
     private var persistJob: Job? = null
     private var scrubDispatchJob: Job? = null
     private var lastScrubSendMs: Long = 0L
+
+    internal data class PreparedWidgetCommand(
+        val seq: Long,
+        val actionKind: String,
+        val optimistic: RoomState,
+    )
+
+    internal suspend fun joinPendingWork() {
+        scope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
+    }
 
     private fun enrichWhiteBlend(command: LightCommand): LightCommand =
         if (command.power &&
@@ -336,7 +381,6 @@ class WickRepository(private val context: Context) {
                     rgb = if (target.isLight) target.rgb else null,
                 ),
             )
-            WickWidgetRenderer.updateAllWidgets(appContext, _state.value)
         }
     }
 
@@ -544,12 +588,17 @@ class WickRepository(private val context: Context) {
                 },
             )
         }
-        RoutineScheduler.syncAll(appContext, next.routines)
+        val toggled = next.routines.firstOrNull { it.id == routineId } ?: return
+        scope.launch {
+            routineSyncOne(toggled, next.routines)
+        }
     }
 
     fun addRoutine(item: RoutineItem) {
         val next = mutate { it.copy(routines = (it.routines + item).sortedBy { r -> r.hour * 60 + r.minute }) }
-        RoutineScheduler.syncAll(appContext, next.routines)
+        scope.launch {
+            routineSyncOne(item, next.routines)
+        }
         emitBanner("Added ${item.name} at ${item.timeLabel}")
     }
 
@@ -559,15 +608,20 @@ class WickRepository(private val context: Context) {
                 .sortedBy { r -> r.hour * 60 + r.minute }
             current.copy(routines = updated)
         }
-        RoutineScheduler.syncAll(appContext, next.routines)
+        scope.launch {
+            routineSyncOne(item, next.routines)
+        }
         emitBanner("Saved ${item.name} for ${item.timeLabel}")
     }
 
     fun removeRoutine(routineId: String) {
         val removed = _state.value.routines.firstOrNull { it.id == routineId }
         val next = mutate { it.copy(routines = it.routines.filterNot { r -> r.id == routineId }) }
-        if (removed != null) RoutineScheduler.cancel(appContext, removed)
-        RoutineScheduler.syncAll(appContext, next.routines)
+        if (removed != null) {
+            scope.launch {
+                routineCancel(removed, next.routines)
+            }
+        }
         emitBanner("Removed routine")
     }
 
@@ -672,8 +726,16 @@ class WickRepository(private val context: Context) {
         if (!targetRoom.isNullOrBlank() && targets.isEmpty()) {
             return current
         }
-        val optimistic = mutate { it.applySceneToRoom(preset, targetRoom).copy(widgetLinkState = WidgetLinkState.SENDING) }
-        WickWidgetRenderer.updateAllWidgets(appContext, optimistic)
+        val prevLinkState = current.widgetLinkState
+        val optimisticLinkState = if (prevLinkState != WidgetLinkState.SYNCED) {
+            WidgetLinkState.SENDING
+        } else {
+            WidgetLinkState.SYNCED
+        }
+        val optimistic = mutate(notifyWidgets = false) {
+            it.applySceneToRoom(preset, targetRoom).copy(widgetLinkState = optimisticLinkState)
+        }
+        widgetUpdater(optimistic)
         val cmd = enrichWhiteBlend(
             LightCommand(
                 power = true,
@@ -691,13 +753,16 @@ class WickRepository(private val context: Context) {
         }
         val results = sendToAllDevices(updatedTargets, cmd)
         val anyDelivered = results.any { it.delivered }
-        val finalState = mutate { s ->
+        val nextLinkState = if (anyDelivered) WidgetLinkState.SYNCED else prevLinkState
+        val finalState = mutate(notifyWidgets = false) { s ->
             s.copy(
-                widgetLinkState = if (anyDelivered) WidgetLinkState.SYNCED else s.widgetLinkState,
+                widgetLinkState = nextLinkState,
                 lastSyncedLabel = if (anyDelivered) "LAN (${results.first { it.delivered }.latencyMs} ms)" else s.lastSyncedLabel,
             )
         }
-        WickWidgetRenderer.updateAllWidgets(appContext, finalState)
+        if (nextLinkState != optimisticLinkState) {
+            widgetUpdater(finalState)
+        }
         return finalState
     }
 
@@ -761,12 +826,10 @@ class WickRepository(private val context: Context) {
     }
 
     /**
-     * Executes a direct widget action with zero-wait UDP dispatch:
-     * 1. Computes optimistic state in memory (<0.1ms) without triggering redundant mutate() widget rebuilds.
-     * 2. Blasts the LAN UDP packet AND updates the widget concurrently (0ms wait behind RemoteViews IPC).
-     * 3. Skips the second AppWidgetManager redraw completely on the happy path (no double-flash or launcher throttle).
+     * Pure in-memory (<0.05ms) optimistic state update for widget/Quick-Tile taps so callers
+     * (like WickQuickTileService.onClick) can flip UI on Main Thread immediately before IO dispatch.
      */
-    suspend fun executeWidgetCommand(actionKind: String, payload: String?): RoomState {
+    internal fun beginWidgetCommand(actionKind: String, payload: String?): PreparedWidgetCommand {
         val seq = widgetCommandSeq.incrementAndGet()
         val prev = _state.value
         val wasOfflineOrRetrying = actionKind == "retry" || prev.widgetLinkState != WidgetLinkState.SYNCED
@@ -789,6 +852,23 @@ class WickRepository(private val context: Context) {
             }
             optimistic
         }
+        return PreparedWidgetCommand(seq = seq, actionKind = actionKind, optimistic = optimistic)
+    }
+
+    /**
+     * Executes a direct widget action with zero-wait UDP dispatch:
+     * 1. Computes optimistic state in memory (<0.1ms) without triggering redundant mutate() widget rebuilds.
+     * 2. Blasts the LAN UDP packet ONLY to scoped `targetDevices` AND updates the widget concurrently.
+     * 3. Offloads dead-bulb DHCP recovery off the `goAsync()` hot path whenever online bulbs already delivered.
+     * 4. Skips the second AppWidgetManager redraw completely on the happy path.
+     */
+    suspend fun executeWidgetCommand(actionKind: String, payload: String?): RoomState =
+        finishWidgetCommand(beginWidgetCommand(actionKind, payload))
+
+    internal suspend fun finishWidgetCommand(prepared: PreparedWidgetCommand): RoomState {
+        val seq = prepared.seq
+        val actionKind = prepared.actionKind
+        val optimistic = prepared.optimistic
 
         val cmd = enrichWhiteBlend(
             LightCommand(
@@ -800,36 +880,103 @@ class WickRepository(private val context: Context) {
                 speed = if (optimistic.activeScene?.isDynamic == true) optimistic.dynamicSpeed else null,
             ),
         )
-        val targets = optimistic.placeDevices
+        // Dispatch ONLY to scoped targetDevices (matching optimistic state mutation)
+        val targets = optimistic.targetDevices
 
         var recoveredAnyIp = false
         val results = coroutineScope {
-            // Priority 1: Fire UDP packet IMMEDIATELY at t = 0ms (never wait for RemoteViews or SharedPreferences)
-            val networkDeferred = async {
-                var res = sendToAllDevices(targets, cmd)
-                val failedWizIds = res
-                    .filterNot { it.delivered }
-                    .map { it.deviceId }
-                    .filter { id ->
-                        targets.any { it.id == id && it.protocol == ProtocolKind.WIZ_UDP && it.macAddress.isNotBlank() }
+            val firstDelivered = CompletableDeferred<CommandResult>()
+            val allDone = CompletableDeferred<List<CommandResult>>()
+            val deliveredResults = Collections.synchronizedList(mutableListOf<CommandResult>())
+
+            // Launch LAN dispatch on repository scope so slow/dead stragglers don't hold goAsync()
+            // once online bulbs have already responded, while still completing retries & async recovery.
+            scope.launch {
+                var allRes: List<CommandResult>? = null
+                try {
+                    allRes = coroutineScope {
+                        targets.map { device ->
+                            async {
+                                val r = sendToDevice(device, cmd)
+                                if (r.delivered) {
+                                    deliveredResults.add(r)
+                                    firstDelivered.complete(r)
+                                }
+                                r
+                            }
+                        }.awaitAll()
                     }
-                    .toSet()
-                if (failedWizIds.isNotEmpty() && seq == widgetCommandSeq.get()) {
-                    val recovered = recoverMissingWizIps(failedWizIds, force = true)
-                    if (recovered.isNotEmpty()) {
-                        recoveredAnyIp = true
-                        val retryResults = sendToAllDevices(recovered, cmd)
-                        val retryMap = retryResults.associateBy { it.deviceId }
-                        res = res.map { retryMap[it.deviceId] ?: it }
+                    allDone.complete(allRes)
+                } finally {
+                    if (!allDone.isCompleted) {
+                        allDone.complete(synchronized(deliveredResults) { deliveredResults.toList() })
                     }
                 }
-                res
+                val completedRes = allRes ?: return@launch
+
+                // Async recovery off goAsync() when at least one online bulb already delivered
+                val failedWizIds = extractFailedWizIds(completedRes, targets)
+                if (failedWizIds.isNotEmpty() &&
+                    seq == widgetCommandSeq.get() &&
+                    completedRes.any { it.delivered } &&
+                    actionKind != "retry"
+                ) {
+                    val recovered = recoverMissingWizIps(failedWizIds, force = false)
+                    if (recovered.isNotEmpty() && seq == widgetCommandSeq.get()) {
+                        sendToAllDevices(recovered, cmd)
+                    }
+                }
             }
 
-            // Priority 2: Update widget visually + persist latest state in parallel (single-bucket, 0 PendingIntent IPCs)
+            // Priority 1: Await LAN response (bounded straggler grace once any online bulb delivers)
+            val networkDeferred = async {
+                if (targets.isEmpty()) {
+                    emptyList()
+                } else if (actionKind == "retry" || targets.size == 1) {
+                    var res = allDone.await()
+                    val failedWizIds = extractFailedWizIds(res, targets)
+                    if (failedWizIds.isNotEmpty() && seq == widgetCommandSeq.get()) {
+                        val anyDeliveredInitial = res.any { it.delivered }
+                        if (!anyDeliveredInitial || actionKind == "retry") {
+                            val recovered = recoverMissingWizIps(failedWizIds, force = (actionKind == "retry"))
+                            if (recovered.isNotEmpty()) {
+                                recoveredAnyIp = true
+                                val retryResults = sendToAllDevices(recovered, cmd)
+                                val retryMap = retryResults.associateBy { it.deviceId }
+                                res = res.map { retryMap[it.deviceId] ?: it }
+                            }
+                        }
+                    }
+                    res
+                } else {
+                    val completedAll = select<Boolean> {
+                        allDone.onAwait { true }
+                        firstDelivered.onAwait { false }
+                    }
+                    if (completedAll) {
+                        var res = allDone.await()
+                        val failedWizIds = extractFailedWizIds(res, targets)
+                        if (failedWizIds.isNotEmpty() && seq == widgetCommandSeq.get() && res.none { it.delivered }) {
+                            val recovered = recoverMissingWizIps(failedWizIds, force = false)
+                            if (recovered.isNotEmpty()) {
+                                recoveredAnyIp = true
+                                val retryResults = sendToAllDevices(recovered, cmd)
+                                val retryMap = retryResults.associateBy { it.deviceId }
+                                res = res.map { retryMap[it.deviceId] ?: it }
+                            }
+                        }
+                        res
+                    } else {
+                        val maybeAll = withTimeoutOrNull(widgetStragglerGraceMs) { allDone.await() }
+                        maybeAll ?: synchronized(deliveredResults) { deliveredResults.toList() }
+                    }
+                }
+            }
+
+            // Priority 2: Update widget visually + persist latest state in parallel
             launch {
                 val snapshot = _state.value
-                WickWidgetRenderer.updateAllWidgets(appContext, snapshot)
+                widgetUpdater(snapshot)
                 store.save(snapshot)
             }
 
@@ -872,24 +1019,29 @@ class WickRepository(private val context: Context) {
         val visualChanged = targetLinkState != optimistic.widgetLinkState || recoveredAnyIp
         if (visualChanged) {
             store.save(finalState)
-            WickWidgetRenderer.updateAllWidgets(appContext, finalState)
+            widgetUpdater(finalState)
         } else if (finalState.isOffline != optimistic.isOffline) {
             store.save(finalState)
         }
         return finalState
     }
 
+    private fun extractFailedWizIds(
+        results: List<CommandResult>,
+        targets: List<LightDevice>,
+    ): Set<String> = results
+        .filterNot { it.delivered }
+        .map { it.deviceId }
+        .filter { id ->
+            targets.any { it.id == id && it.protocol == ProtocolKind.WIZ_UDP && it.macAddress.isNotBlank() }
+        }
+        .toSet()
+
     private fun dispatchTargets(targets: List<LightDevice>, command: LightCommand) {
         scope.launch {
             val enrichedCmd = enrichWhiteBlend(command)
             var results = sendToAllDevices(targets, enrichedCmd)
-            val failedWizIds = results
-                .filterNot { it.delivered }
-                .map { it.deviceId }
-                .filter { id ->
-                    targets.any { it.id == id && it.protocol == ProtocolKind.WIZ_UDP && it.macAddress.isNotBlank() }
-                }
-                .toSet()
+            val failedWizIds = extractFailedWizIds(results, targets)
             if (failedWizIds.isNotEmpty()) {
                 val recovered = recoverMissingWizIps(failedWizIds)
                 if (recovered.isNotEmpty()) {
@@ -905,15 +1057,23 @@ class WickRepository(private val context: Context) {
             if (anyConfigured) {
                 val anyDelivered = results.any { it.delivered }
                 val vpnOn = lanNetworkProvider.isVpnActive()
+                val nextLinkState = if (anyDelivered) WidgetLinkState.SYNCED else WidgetLinkState.OFFLINE
+                val nextOffline = !anyDelivered
+                var linkChanged = false
+                var latest = _state.value
                 _state.update { current ->
-                    current.copy(
-                        isOffline = !anyDelivered,
+                    linkChanged = current.widgetLinkState != nextLinkState || current.isOffline != nextOffline
+                    latest = current.copy(
+                        isOffline = nextOffline,
                         isVpnActive = vpnOn,
-                        widgetLinkState = if (anyDelivered) WidgetLinkState.SYNCED else WidgetLinkState.OFFLINE,
+                        widgetLinkState = nextLinkState,
                     )
+                    latest
+                }
+                if (linkChanged) {
+                    widgetUpdater(latest)
                 }
             }
-            WickWidgetRenderer.updateAllWidgets(appContext, _state.value)
         }
     }
 
@@ -925,7 +1085,7 @@ class WickRepository(private val context: Context) {
         failedDeviceIds: Set<String>,
         force: Boolean = false,
     ): List<LightDevice> = macRecoveryMutex.withLock {
-        val now = System.currentTimeMillis()
+        val now = clockMs()
         if (!force && now - lastMacRecoveryMs < 15_000L) return@withLock emptyList()
         lastMacRecoveryMs = now
         val discovered = wizAdapter.discover(timeoutMs = 900)
@@ -971,14 +1131,15 @@ class WickRepository(private val context: Context) {
         val enriched = enrichWhiteBlend(command)
         scrubDispatchJob?.cancel()
         scrubDispatchJob = scope.launch {
-            val elapsed = System.currentTimeMillis() - lastScrubSendMs
+            val elapsed = clockMs() - lastScrubSendMs
             if (elapsed < 40L) delay(40L - elapsed)
-            lastScrubSendMs = System.currentTimeMillis()
+            lastScrubSendMs = clockMs()
             coroutineScope {
                 targets.map { d ->
                     async {
                         if (d.protocol == ProtocolKind.WIZ_UDP) {
-                            wizAdapter.sendFast(d, enriched)
+                            val fast = wizAdapter as? WizUdpAdapter
+                            if (fast != null) fast.sendFast(d, enriched) else wizAdapter.sendCommand(d, enriched)
                         } else {
                             tuyaAdapter.sendCommand(d, enriched)
                         }
@@ -993,7 +1154,7 @@ class WickRepository(private val context: Context) {
         devices.map { d -> async { sendToDevice(d, enriched) } }.awaitAll()
     }
 
-    private suspend fun sendToDevice(device: LightDevice, command: LightCommand): dev.wick.app.domain.CommandResult {
+    private suspend fun sendToDevice(device: LightDevice, command: LightCommand): CommandResult {
         val enriched = enrichWhiteBlend(command)
         return when (device.protocol) {
             ProtocolKind.WIZ_UDP -> wizAdapter.sendCommand(device, enriched)
@@ -1007,6 +1168,7 @@ class WickRepository(private val context: Context) {
      */
     private fun mutate(
         coalescePersistence: Boolean = false,
+        notifyWidgets: Boolean = true,
         block: (RoomState) -> RoomState,
     ): RoomState {
         var nextState = _state.value
@@ -1019,8 +1181,14 @@ class WickRepository(private val context: Context) {
             if (coalescePersistence) delay(220L)
             val snapshot = _state.value
             store.save(snapshot)
-            WickWidgetRenderer.updateAllWidgets(appContext, snapshot)
+            if (notifyWidgets) {
+                widgetUpdater(snapshot)
+            }
         }
         return nextState
+    }
+
+    companion object {
+        private const val WIDGET_STRAGGLER_GRACE_MS = 120L
     }
 }
