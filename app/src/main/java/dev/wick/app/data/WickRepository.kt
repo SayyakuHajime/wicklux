@@ -30,6 +30,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,21 +53,24 @@ import java.util.concurrent.atomic.AtomicLong
  * routine alarms, and direct widget updates.
  */
 class WickRepository internal constructor(
-    private val appContext: Context,
+    private val appContext: Context?,
     private val store: StatePersistence,
     private val lanNetworkProvider: LanNetworkProvider,
-    private val wizAdapter: LightAdapter,
-    private val tuyaAdapter: LightAdapter,
+    private val wizAdapter: LightAdapter = WizUdpAdapter(networkProvider = lanNetworkProvider),
+    private val tuyaAdapter: LightAdapter = TuyaLanAdapter(networkProvider = lanNetworkProvider),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val widgetUpdater: (RoomState) -> Unit = { WickWidgetRenderer.updateAllWidgets(appContext, it) },
+    private val widgetUpdater: (RoomState) -> Unit = { snapshot ->
+        appContext?.let { WickWidgetRenderer.updateAllWidgets(it, snapshot) }
+    },
     private val routineSyncOne: (RoutineItem, List<RoutineItem>) -> Unit = { routine, all ->
-        RoutineScheduler.syncOne(appContext, routine, allRoutinesForFingerprint = all)
+        appContext?.let { RoutineScheduler.syncOne(it, routine, allRoutinesForFingerprint = all) }
     },
     private val routineCancel: (RoutineItem, List<RoutineItem>) -> Unit = { routine, all ->
-        RoutineScheduler.cancel(appContext, routine, allRoutinesForFingerprint = all)
+        appContext?.let { RoutineScheduler.cancel(it, routine, allRoutinesForFingerprint = all) }
     },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val widgetStragglerGraceMs: Long = WIDGET_STRAGGLER_GRACE_MS,
+    private val persistCoalesceDelayMs: Long = DEFAULT_PERSIST_COALESCE_MS,
 ) {
     private constructor(
         appContext: Context,
@@ -82,7 +87,6 @@ class WickRepository internal constructor(
         appContext = context.applicationContext,
         lanNetworkProvider = AndroidLanNetworkProvider(context.applicationContext),
     )
-
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     private val _state = MutableStateFlow(store.load())
@@ -97,21 +101,62 @@ class WickRepository internal constructor(
     private val macRecoveryMutex = Mutex()
     private val widgetCommandSeq = AtomicLong(0L)
     private val moodOrphansPruned = AtomicBoolean(false)
-    private var persistJob: Job? = null
+    private val persistSignal = Channel<Unit>(Channel.CONFLATED)
+    private val persistRequestSeq = AtomicLong(0L)
+    private val persistSavedSeq = AtomicLong(0L)
+    private val persistImmediateRequested = AtomicBoolean(false)
+    private val persistNotifyWidgetsRequested = AtomicBoolean(false)
+    private val persistMutex = Mutex()
+    private val persistWorkerJob: Job
     private var scrubDispatchJob: Job? = null
     private var lastScrubSendMs: Long = 0L
 
     init {
         pruneOrphanedMoodCoversOnce()
+        // Single serialized persistence worker: never overlaps store.save() calls,
+        // coalesces high-frequency scrub updates, and guarantees the final state is always saved.
+        persistWorkerJob = scope.launch {
+            for (@Suppress("UNUSED_VARIABLE") signal in persistSignal) {
+                while (true) {
+                    val requestedSeq = persistRequestSeq.get()
+                    if (requestedSeq == persistSavedSeq.get()) break
+
+                    if (!persistImmediateRequested.getAndSet(false) && persistCoalesceDelayMs > 0L) {
+                        val deadlineNs = System.nanoTime() + persistCoalesceDelayMs * 1_000_000L
+                        while (!persistImmediateRequested.get() && System.nanoTime() < deadlineNs) {
+                            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceIn(1L, 25L)
+                            delay(remainingMs)
+                        }
+                        persistImmediateRequested.set(false)
+                    }
+
+                    val seqBeforeSave = persistRequestSeq.get()
+                    val shouldNotifyWidgets = persistNotifyWidgetsRequested.getAndSet(false)
+                    val snapshot = _state.value
+                    runCatching {
+                        persistMutex.withLock {
+                            store.save(snapshot)
+                        }
+                    }
+                    if (shouldNotifyWidgets) {
+                        runCatching {
+                            widgetUpdater(snapshot)
+                        }
+                    }
+                    persistSavedSeq.set(seqBeforeSave)
+                }
+            }
+        }
     }
 
     private fun pruneOrphanedMoodCoversOnce() {
+        val ctx = appContext ?: return
         if (!moodOrphansPruned.compareAndSet(false, true)) return
         scope.launch {
             val activeFiles = _state.value.customMoods
                 .mapNotNull { it.coverImageFile }
                 .toSet()
-            MoodCoverStore.pruneOrphans(appContext, activeFiles)
+            MoodCoverStore.pruneOrphans(ctx, activeFiles)
         }
     }
 
@@ -122,9 +167,11 @@ class WickRepository internal constructor(
     )
 
     internal suspend fun joinPendingWork() {
-        scope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
+        scope.coroutineContext[Job]?.children?.toList()
+            ?.filter { it !== persistWorkerJob }
+            ?.forEach { it.join() }
+        awaitPersistenceIdle()
     }
-
     private fun enrichWhiteBlend(command: LightCommand): LightCommand =
         if (command.power &&
             command.rgb != null &&
@@ -241,8 +288,10 @@ class WickRepository internal constructor(
         mutate { it.copy(customMoods = it.customMoods.filterNot { m -> m.id == moodId }) }
         removed?.coverImageFile?.let { fileName ->
             MoodCoverStore.evictFromCache(fileName)
-            scope.launch {
-                MoodCoverStore.deleteCover(appContext, fileName)
+            appContext?.let { ctx ->
+                scope.launch {
+                    MoodCoverStore.deleteCover(ctx, fileName)
+                }
             }
         }
         emitBanner("Removed custom mood")
@@ -288,11 +337,11 @@ class WickRepository internal constructor(
     }
 
     fun selectRoom(room: String?) {
-        mutate { it.copy(selectedRoom = room, selectedDeviceId = null) }
+        _state.update { it.copy(selectedRoom = room, selectedDeviceId = null) }
     }
 
     fun selectDeviceScope(deviceId: String?) {
-        mutate { it.copy(selectedDeviceId = deviceId) }
+        _state.update { it.copy(selectedDeviceId = deviceId) }
     }
 
     // ==================== LIGHTING CONTROLS ====================
@@ -400,6 +449,7 @@ class WickRepository internal constructor(
                     rgb = if (target.isLight) target.rgb else null,
                 ),
             )
+
         }
     }
 
@@ -534,9 +584,31 @@ class WickRepository internal constructor(
     }
 
     fun addDevice(device: LightDevice) {
-        val scoped = device.copy(placeId = _state.value.activePlace.id)
-        mutate { it.copy(devices = it.devices + scoped) }
-        emitBanner("Added ${scoped.name} (${scoped.brand})")
+        var addedName = device.name
+        var addedBrand = device.brand
+        mutate { current ->
+            val scoped = device.copy(placeId = current.activePlace.id)
+            addedName = scoped.name
+            addedBrand = scoped.brand
+            current.copy(devices = current.devices + scoped)
+        }
+        emitBanner("Added $addedName ($addedBrand)")
+    }
+
+    fun addDevices(devices: List<LightDevice>) {
+        if (devices.isEmpty()) return
+        if (devices.size == 1) {
+            addDevice(devices.first())
+            return
+        }
+        var addedCount = 0
+        mutate { current ->
+            val activePlaceId = current.activePlace.id
+            val scoped = devices.map { it.copy(placeId = activePlaceId) }
+            addedCount = scoped.size
+            current.copy(devices = current.devices + scoped)
+        }
+        emitBanner("Added $addedCount lights")
     }
 
     fun removeDevice(deviceId: String) {
@@ -996,7 +1068,9 @@ class WickRepository internal constructor(
             launch {
                 val snapshot = _state.value
                 widgetUpdater(snapshot)
-                store.save(snapshot)
+                persistMutex.withLock {
+                    store.save(snapshot)
+                }
             }
 
             networkDeferred.await()
@@ -1037,10 +1111,14 @@ class WickRepository internal constructor(
         // Only trigger a second widget IPC if visual link status actually changed (offline / recovered) or IP healed
         val visualChanged = targetLinkState != optimistic.widgetLinkState || recoveredAnyIp
         if (visualChanged) {
-            store.save(finalState)
+            persistMutex.withLock {
+                store.save(finalState)
+            }
             widgetUpdater(finalState)
         } else if (finalState.isOffline != optimistic.isOffline) {
-            store.save(finalState)
+            persistMutex.withLock {
+                store.save(finalState)
+            }
         }
         return finalState
     }
@@ -1093,6 +1171,7 @@ class WickRepository internal constructor(
                     widgetUpdater(latest)
                 }
             }
+
         }
     }
 
@@ -1182,8 +1261,8 @@ class WickRepository internal constructor(
     }
 
     /**
-     * Updates StateFlow in <0.05ms on the calling thread; offloads JSON serialization and
-     * AppWidgetManager Binder IPC to Dispatchers.IO (coalesced during continuous scrubbing).
+     * Updates StateFlow in <0.05ms on the calling thread; enqueues persistence and widget updates
+     * onto the single serialized conflated worker on Dispatchers.IO.
      */
     private fun mutate(
         coalescePersistence: Boolean = false,
@@ -1195,19 +1274,34 @@ class WickRepository internal constructor(
             nextState = block(current)
             nextState
         }
-        persistJob?.cancel()
-        persistJob = scope.launch {
-            if (coalescePersistence) delay(220L)
-            val snapshot = _state.value
-            store.save(snapshot)
-            if (notifyWidgets) {
-                widgetUpdater(snapshot)
-            }
+        persistRequestSeq.incrementAndGet()
+        if (notifyWidgets) {
+            persistNotifyWidgetsRequested.set(true)
         }
+        if (!coalescePersistence) {
+            persistImmediateRequested.set(true)
+        }
+        persistSignal.trySend(Unit)
         return nextState
+    }
+
+    internal suspend fun awaitPersistenceIdle(timeoutMs: Long = 5_000L) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (persistSavedSeq.get() == persistRequestSeq.get() && !persistMutex.isLocked) {
+                return
+            }
+            delay(2L)
+        }
+    }
+
+    internal fun closeForTest() {
+        scope.cancel()
+        persistSignal.close()
     }
 
     companion object {
         private const val WIDGET_STRAGGLER_GRACE_MS = 120L
+        private const val DEFAULT_PERSIST_COALESCE_MS = 220L
     }
 }
