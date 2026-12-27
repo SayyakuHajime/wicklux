@@ -47,6 +47,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
@@ -192,7 +193,11 @@ class WickRepository internal constructor(
     private fun whiteBlendFor(state: RoomState, rgb: Triple<Int, Int, Int>?): Int? =
         if (rgb != null && state.settings.brighterColors) 64 else null
 
-    /** Silently polls local WiZ bulbs on app open/resume so UI & widgets always reflect real hardware state. */
+    /**
+     * Silently polls local WiZ bulbs on app open/resume over a single multiplexed socket.
+     * Flushes online bulbs progressively to the UI instead of blocking behind dead bulbs or
+     * MAC recovery, skips /24 sweeps on silent startup sync, and skips mutate() when nothing changed.
+     */
     fun syncLiveStateFromLan(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - lastAutoSyncMs < 4_000L) return
@@ -202,54 +207,36 @@ class WickRepository internal constructor(
         if (wizDevices.isEmpty()) return
 
         scope.launch {
-            val vpnOn = lanNetworkProvider.isVpnActive()
-            var probed = coroutineScope {
-                wizDevices.map { d -> async { d.id to wizAdapter.queryState(d) } }.awaitAll().toMap()
-            }
-            val missingIds = probed.filterValues { it == null }.keys
-            if (missingIds.isNotEmpty() && wizDevices.any { it.id in missingIds && it.macAddress.isNotBlank() }) {
-                val recovered = recoverMissingWizIps(missingIds)
-                if (recovered.isNotEmpty()) {
-                    val reProbed = coroutineScope {
-                        recovered.map { d -> async { d.id to wizAdapter.queryState(d) } }.awaitAll().toMap()
+            runProgressiveLanSync(
+                wizDevices = wizDevices,
+                wizAdapter = wizAdapter,
+                lanNetworkProvider = lanNetworkProvider,
+                allowSubnetSweep = false,
+                onFlushProbed = { probed, vpnOn ->
+                    if (applyProbedLiveState(_state.value, probed, vpnOn) != null) {
+                        mutate { current -> applyProbedLiveState(current, probed, vpnOn) ?: current }
                     }
-                    probed = probed + reProbed
-                }
-            }
-            if (probed.values.none { it != null }) {
-                _state.update { it.copy(isOffline = true, isVpnActive = vpnOn) }
-                return@launch
-            }
-            mutate { current ->
-                val updatedDevices = current.devices.map { d ->
-                    val p = probed[d.id]
-                    if (p != null) {
-                        d.copy(
-                            isOn = p.power,
-                            brightness = p.brightness ?: d.brightness,
-                            kelvin = p.kelvin ?: d.kelvin,
-                            rgb = p.rgb,
-                            isReachable = true,
-                            rssiDbm = p.rssiDbm ?: d.rssiDbm,
-                        )
-                    } else {
-                        d
+                },
+                onAllOffline = { vpnOn ->
+                    _state.update { current ->
+                        if (current.isOffline && current.isVpnActive == vpnOn) current
+                        else current.copy(isOffline = true, isVpnActive = vpnOn)
                     }
-                }
-                val firstLive = updatedDevices.firstOrNull { it.id in probed && probed[it.id] != null }
-                val anyOn = updatedDevices.filter { it.placeId == current.activePlace.id }.any { it.isOn }
-                current.copy(
-                    devices = updatedDevices,
-                    power = anyOn,
-                    brightness = firstLive?.brightness ?: current.brightness,
-                    kelvin = firstLive?.kelvin ?: current.kelvin,
-                    activeRgb = firstLive?.rgb ?: current.activeRgb,
-                    isOffline = false,
-                    isVpnActive = vpnOn,
-                    widgetLinkState = WidgetLinkState.SYNCED,
-                    lastSyncedLabel = "Just now",
-                )
-            }
+                },
+                onRecoverMissing = { missingIds, allowSweep ->
+                    recoverMissingWizIpsWithPilots(
+                        failedDeviceIds = missingIds,
+                        force = false,
+                        allowSubnetSweep = allowSweep,
+                    )
+                },
+                onApplyRecovered = { recovered, vpnOn ->
+                    val recoveredPilots = recovered.associate { it.device.id to it.pilot }
+                    if (applyProbedLiveState(_state.value, recoveredPilots, vpnOn) != null) {
+                        mutate { current -> applyProbedLiveState(current, recoveredPilots, vpnOn) ?: current }
+                    }
+                },
+            )
         }
     }
 
@@ -642,32 +629,11 @@ class WickRepository internal constructor(
             val discovered = wizAdapter.discover(timeoutMs = 1200)
             if (discovered.isNotEmpty()) {
                 mutate { current ->
-                    val activePlaceId = current.activePlace.id
-                    val merged = current.devices
-                        .filterNot { RoomState.isLegacyPlaceholder(it) }
-                        .toMutableList()
-                    discovered.forEach { rawFound ->
-                        val found = rawFound.copy(placeId = activePlaceId)
-                        val existingIdx = merged.indexOfFirst {
-                            (found.macAddress.isNotBlank() && it.macAddress.equals(found.macAddress, ignoreCase = true)) ||
-                                (it.placeId == activePlaceId && it.ipAddress == found.ipAddress)
-                        }
-                        if (existingIdx >= 0) {
-                            val existing = merged[existingIdx]
-                            merged[existingIdx] = existing.copy(
-                                ipAddress = found.ipAddress,
-                                macAddress = found.macAddress.ifBlank { existing.macAddress },
-                                capability = if (found.capabilityDetected) found.capability else existing.capability,
-                                minKelvin = if (found.kelvinRangeDetected) found.minKelvin else existing.minKelvin,
-                                maxKelvin = if (found.kelvinRangeDetected) found.maxKelvin else existing.maxKelvin,
-                                firmwareVersion = found.firmwareVersion.ifBlank { existing.firmwareVersion },
-                                rssiDbm = found.rssiDbm ?: existing.rssiDbm,
-                                isReachable = true,
-                            )
-                        } else {
-                            merged.add(found)
-                        }
-                    }
+                    val merged = mergeDiscoveredDevices(
+                        currentDevices = current.devices,
+                        discovered = discovered,
+                        activePlaceId = current.activePlace.id,
+                    )
                     current.copy(devices = merged, isScanning = false, isOffline = false, lastSyncedLabel = "Just now")
                 }
                 emitBanner("Found ${discovered.size} WiZ ${if (discovered.size == 1) "light" else "lights"} on Wi-Fi")
@@ -875,17 +841,23 @@ class WickRepository internal constructor(
             val wizDevices = _state.value.placeDevices.filter {
                 it.protocol == ProtocolKind.WIZ_UDP && it.ipAddress.isNotBlank()
             }
-            var probed = coroutineScope {
-                wizDevices.map { d -> async { d.id to wizAdapter.queryState(d) } }.awaitAll().toMap()
+            val concreteWiz = wizAdapter as? WizUdpAdapter
+            val probed = if (concreteWiz != null) {
+                concreteWiz.queryStates(wizDevices).toMutableMap()
+            } else {
+                coroutineScope {
+                    wizDevices.map { d -> async { d.id to wizAdapter.queryState(d) } }.awaitAll().toMap().toMutableMap()
+                }
             }
             val missingIds = probed.filterValues { it == null }.keys
             if (missingIds.isNotEmpty() && wizDevices.any { it.id in missingIds && it.macAddress.isNotBlank() }) {
-                val recovered = recoverMissingWizIps(missingIds, force = true)
-                if (recovered.isNotEmpty()) {
-                    val reProbed = coroutineScope {
-                        recovered.map { d -> async { d.id to wizAdapter.queryState(d) } }.awaitAll().toMap()
-                    }
-                    probed = probed + reProbed
+                val recovered = recoverMissingWizIpsWithPilots(
+                    failedDeviceIds = missingIds,
+                    force = true,
+                    allowSubnetSweep = true,
+                )
+                for (item in recovered) {
+                    probed[item.device.id] = item.pilot
                 }
             }
             val anyLive = probed.values.any { it != null }
@@ -1020,7 +992,7 @@ class WickRepository internal constructor(
                         val completedRes = allRes ?: return@launch
 
                         // Async recovery off goAsync() when at least one online bulb already delivered
-                        val failedWizIds = extractFailedWizIds(completedRes, targets)
+                        val failedWizIds = findRecoverableWizIds(completedRes, targets)
                         if (failedWizIds.isNotEmpty() &&
                             seq == widgetCommandSeq.get() &&
                             completedRes.any { it.delivered } &&
@@ -1161,13 +1133,7 @@ class WickRepository internal constructor(
     private fun extractFailedWizIds(
         results: List<CommandResult>,
         targets: List<LightDevice>,
-    ): Set<String> = results
-        .filterNot { it.delivered }
-        .map { it.deviceId }
-        .filter { id ->
-            targets.any { it.id == id && it.protocol == ProtocolKind.WIZ_UDP && it.macAddress.isNotBlank() }
-        }
-        .toSet()
+    ): Set<String> = findRecoverableWizIds(results, targets)
 
     private fun selectionScopeKey(state: RoomState): String = when {
         state.selectedDeviceId != null -> "device:${state.activePlace.id}:${state.selectedDeviceId}"
@@ -1183,7 +1149,7 @@ class WickRepository internal constructor(
         val enrichedCmd = enrichWhiteBlend(command)
         commandDispatcher.dispatch(scopeKey = scopeKey, targets = targets, command = enrichedCmd) { initialResults ->
             var results = initialResults
-            val failedWizIds = extractFailedWizIds(results, targets)
+            val failedWizIds = findRecoverableWizIds(results, targets)
             if (failedWizIds.isNotEmpty()) {
                 coroutineContext.ensureActive()
                 val recovered = recoverMissingWizIps(failedWizIds)
@@ -1225,46 +1191,80 @@ class WickRepository internal constructor(
 
     /**
      * Automatic DHCP IP recovery: when saved WiZ bulbs stop responding on their old IP,
-     * runs a rate-limited LAN discovery and matches them by MAC address to heal their IP silently.
+     * runs a targeted, rate-limited LAN discovery (without Pass 3 metadata RPCs) and matches
+     * them by MAC address to heal their IP silently. Skips mutate() when nothing recovers.
      */
     private suspend fun recoverMissingWizIps(
         failedDeviceIds: Set<String>,
         force: Boolean = false,
-    ): List<LightDevice> = macRecoveryMutex.withLock {
+        allowSubnetSweep: Boolean = true,
+    ): List<LightDevice> = recoverMissingWizIpsWithPilots(
+        failedDeviceIds = failedDeviceIds,
+        force = force,
+        allowSubnetSweep = allowSubnetSweep,
+    ).map { it.device }
+
+    private suspend fun recoverMissingWizIpsWithPilots(
+        failedDeviceIds: Set<String>,
+        force: Boolean = false,
+        allowSubnetSweep: Boolean = true,
+    ): List<RecoveredWiz> = macRecoveryMutex.withLock {
         val now = clockMs()
         if (!force && now - lastMacRecoveryMs < 15_000L) return@withLock emptyList()
+
+        val targetMacs = _state.value.devices
+            .asSequence()
+            .filter { it.id in failedDeviceIds && it.macAddress.isNotBlank() }
+            .map { it.macAddress.lowercase() }
+            .toSet()
+        if (targetMacs.isEmpty()) return@withLock emptyList()
+
         lastMacRecoveryMs = now
-        val discovered = wizAdapter.discover(timeoutMs = 900)
+        val concreteWiz = wizAdapter as? WizUdpAdapter
+        val discovered = if (concreteWiz != null) {
+            concreteWiz.discoverWithPilots(
+                timeoutMs = 900,
+                targetMacs = targetMacs,
+                enrichMetadata = false,
+                allowSubnetSweep = allowSubnetSweep,
+            )
+        } else {
+            wizAdapter.discover(timeoutMs = 900).map { d ->
+                WizUdpAdapter.DiscoveredWiz(
+                    device = d,
+                    pilot = LightCommand(
+                        power = d.isOn,
+                        brightness = d.brightness,
+                        kelvin = d.kelvin,
+                        rgb = d.rgb,
+                        rssiDbm = d.rssiDbm,
+                    ),
+                )
+            }
+        }
         if (discovered.isEmpty()) return@withLock emptyList()
         val byMac = discovered
-            .filter { it.macAddress.isNotBlank() }
-            .associateBy { it.macAddress.lowercase() }
+            .filter { it.device.macAddress.isNotBlank() }
+            .associateBy { it.device.macAddress.lowercase() }
         if (byMac.isEmpty()) return@withLock emptyList()
 
-        val recovered = mutableListOf<LightDevice>()
+        val (previewState, previewRecovered) = applyRecoveredWizDevices(
+            current = _state.value,
+            failedDeviceIds = failedDeviceIds,
+            discoveredByMac = byMac,
+        )
+        if (previewRecovered.isEmpty()) return@withLock emptyList()
+        if (previewState == null) return@withLock previewRecovered
+
+        var recovered: List<RecoveredWiz> = emptyList()
         mutate { current ->
-            recovered.clear()
-            val updated = current.devices.map { existing ->
-                val match = if (existing.id in failedDeviceIds && existing.macAddress.isNotBlank()) {
-                    byMac[existing.macAddress.lowercase()]
-                } else null
-                if (match != null && match.ipAddress != existing.ipAddress) {
-                    val healed = existing.copy(
-                        ipAddress = match.ipAddress,
-                        capability = if (match.capabilityDetected) match.capability else existing.capability,
-                        minKelvin = if (match.kelvinRangeDetected) match.minKelvin else existing.minKelvin,
-                        maxKelvin = if (match.kelvinRangeDetected) match.maxKelvin else existing.maxKelvin,
-                        firmwareVersion = match.firmwareVersion.ifBlank { existing.firmwareVersion },
-                        rssiDbm = match.rssiDbm ?: existing.rssiDbm,
-                        isReachable = true,
-                    )
-                    recovered.add(healed)
-                    healed
-                } else {
-                    existing
-                }
-            }
-            if (recovered.isEmpty()) current else current.copy(devices = updated, isOffline = false)
+            val (nextState, rec) = applyRecoveredWizDevices(
+                current = current,
+                failedDeviceIds = failedDeviceIds,
+                discoveredByMac = byMac,
+            )
+            recovered = rec
+            nextState ?: current
         }
         recovered
     }
@@ -1287,6 +1287,7 @@ class WickRepository internal constructor(
     /**
      * Updates StateFlow in <0.05ms on the calling thread; enqueues persistence and widget updates
      * onto the single serialized conflated worker on Dispatchers.IO.
+     * Skips persistence and widget IPC completely when the block produces no state change.
      */
     private fun mutate(
         coalescePersistence: Boolean = false,
@@ -1294,10 +1295,14 @@ class WickRepository internal constructor(
         block: (RoomState) -> RoomState,
     ): RoomState {
         var nextState = _state.value
+        var changed = false
         _state.update { current ->
-            nextState = block(current)
-            nextState
+            val computed = block(current)
+            changed = computed != current
+            nextState = computed
+            computed
         }
+        if (!changed) return nextState
         persistRequestSeq.incrementAndGet()
         if (notifyWidgets) {
             persistNotifyWidgetsRequested.set(true)
@@ -1327,6 +1332,334 @@ class WickRepository internal constructor(
     companion object {
         private const val WIDGET_STRAGGLER_GRACE_MS = 120L
         private const val DEFAULT_PERSIST_COALESCE_MS = 220L
+
+        internal data class RecoveredWiz(
+            val device: LightDevice,
+            val pilot: LightCommand,
+        )
+
+        /**
+         * O(N) HashMap-indexed device merge for `scanNearbyLights()`, matching by MAC first
+         * and then by `(activePlaceId, ipAddress)`.
+         */
+        internal fun mergeDiscoveredDevices(
+            currentDevices: List<LightDevice>,
+            discovered: List<LightDevice>,
+            activePlaceId: String,
+        ): List<LightDevice> {
+            val merged = ArrayList<LightDevice>(currentDevices.size + discovered.size)
+            val indexByMac = HashMap<String, Int>(currentDevices.size * 2)
+            val indexByPlaceIp = HashMap<String, Int>(currentDevices.size * 2)
+
+            for (d in currentDevices) {
+                if (RoomState.isLegacyPlaceholder(d)) continue
+                val idx = merged.size
+                merged.add(d)
+                if (d.macAddress.isNotBlank()) {
+                    indexByMac.putIfAbsent(d.macAddress.lowercase(), idx)
+                }
+                if (d.placeId == activePlaceId && d.ipAddress.isNotBlank()) {
+                    indexByPlaceIp.putIfAbsent(d.ipAddress, idx)
+                }
+            }
+
+            for (rawFound in discovered) {
+                val found = rawFound.copy(placeId = activePlaceId)
+                val normMac = found.macAddress.lowercase()
+                val existingIdx = (if (normMac.isNotBlank()) indexByMac[normMac] else null)
+                    ?: if (found.ipAddress.isNotBlank()) indexByPlaceIp[found.ipAddress] else null
+
+                if (existingIdx != null) {
+                    val existing = merged[existingIdx]
+                    val updated = existing.copy(
+                        ipAddress = found.ipAddress,
+                        macAddress = found.macAddress.ifBlank { existing.macAddress },
+                        capability = if (found.capabilityDetected) found.capability else existing.capability,
+                        minKelvin = if (found.kelvinRangeDetected) found.minKelvin else existing.minKelvin,
+                        maxKelvin = if (found.kelvinRangeDetected) found.maxKelvin else existing.maxKelvin,
+                        firmwareVersion = found.firmwareVersion.ifBlank { existing.firmwareVersion },
+                        rssiDbm = found.rssiDbm ?: existing.rssiDbm,
+                        isReachable = true,
+                    )
+                    merged[existingIdx] = updated
+                    if (existing.placeId == activePlaceId && existing.ipAddress != updated.ipAddress) {
+                        if (indexByPlaceIp[existing.ipAddress] == existingIdx) {
+                            indexByPlaceIp.remove(existing.ipAddress)
+                        }
+                    }
+                    if (updated.macAddress.isNotBlank()) {
+                        indexByMac[updated.macAddress.lowercase()] = existingIdx
+                    }
+                    if (updated.placeId == activePlaceId && updated.ipAddress.isNotBlank()) {
+                        indexByPlaceIp[updated.ipAddress] = existingIdx
+                    }
+                } else {
+                    val newIdx = merged.size
+                    merged.add(found)
+                    if (normMac.isNotBlank()) {
+                        indexByMac.putIfAbsent(normMac, newIdx)
+                    }
+                    if (found.ipAddress.isNotBlank()) {
+                        indexByPlaceIp.putIfAbsent(found.ipAddress, newIdx)
+                    }
+                }
+            }
+            return merged
+        }
+
+        /**
+         * O(N) HashSet lookup for failed WiZ device IDs eligible for MAC DHCP recovery.
+         */
+        internal fun findRecoverableWizIds(
+            results: List<CommandResult>,
+            targets: List<LightDevice>,
+        ): Set<String> {
+            val recoverableWizIds = HashSet<String>(targets.size * 2)
+            for (target in targets) {
+                if (target.protocol == ProtocolKind.WIZ_UDP && target.macAddress.isNotBlank()) {
+                    recoverableWizIds.add(target.id)
+                }
+            }
+            if (recoverableWizIds.isEmpty()) return emptySet()
+            val failed = HashSet<String>()
+            for (result in results) {
+                if (!result.delivered && result.deviceId in recoverableWizIds) {
+                    failed.add(result.deviceId)
+                }
+            }
+            return failed
+        }
+
+        /**
+         * Applies live probed WiZ pilot states onto [current], returning null if zero meaningful
+         * fields (power/brightness/kelvin/rgb/reachability/offline/vpn/link state) changed.
+         */
+        internal fun applyProbedLiveState(
+            current: RoomState,
+            probed: Map<String, LightCommand>,
+            vpnOn: Boolean,
+        ): RoomState? {
+            if (probed.isEmpty()) return null
+            var devicesMeaningfullyChanged = false
+            var firstLive: LightDevice? = null
+            var anyOnInActivePlace = false
+            val activePlaceId = current.activePlace.id
+
+            val updatedDevices = current.devices.map { d ->
+                val p = probed[d.id]
+                val next = if (p != null) {
+                    val updated = d.copy(
+                        isOn = p.power,
+                        brightness = p.brightness ?: d.brightness,
+                        kelvin = p.kelvin ?: d.kelvin,
+                        rgb = p.rgb,
+                        isReachable = true,
+                        rssiDbm = p.rssiDbm ?: d.rssiDbm,
+                    )
+                    if (updated.isOn != d.isOn ||
+                        updated.brightness != d.brightness ||
+                        updated.kelvin != d.kelvin ||
+                        updated.rgb != d.rgb ||
+                        updated.isReachable != d.isReachable
+                    ) {
+                        devicesMeaningfullyChanged = true
+                    }
+                    if (firstLive == null) firstLive = updated
+                    updated
+                } else {
+                    d
+                }
+                if (next.placeId == activePlaceId && next.isOn) {
+                    anyOnInActivePlace = true
+                }
+                next
+            }
+
+            if (firstLive == null) return null
+
+            val nextBrightness = firstLive!!.brightness
+            val nextKelvin = firstLive!!.kelvin
+            val nextActiveRgb = firstLive!!.rgb ?: current.activeRgb
+
+            val stateChanged = devicesMeaningfullyChanged ||
+                anyOnInActivePlace != current.power ||
+                nextBrightness != current.brightness ||
+                nextKelvin != current.kelvin ||
+                nextActiveRgb != current.activeRgb ||
+                current.isOffline ||
+                current.isVpnActive != vpnOn ||
+                current.widgetLinkState != WidgetLinkState.SYNCED
+
+            if (!stateChanged) return null
+
+            return current.copy(
+                devices = updatedDevices,
+                power = anyOnInActivePlace,
+                brightness = nextBrightness,
+                kelvin = nextKelvin,
+                activeRgb = nextActiveRgb,
+                isOffline = false,
+                isVpnActive = vpnOn,
+                widgetLinkState = WidgetLinkState.SYNCED,
+                lastSyncedLabel = "Just now",
+            )
+        }
+
+        /**
+         * Heals MAC-matched WiZ devices directly from discovery results (preserving live pilot
+         * fields without needing a follow-up queryState RPC). Returns `(null, emptyList())` when
+         * nothing matched so callers skip mutate() completely.
+         */
+        internal fun applyRecoveredWizDevices(
+            current: RoomState,
+            failedDeviceIds: Set<String>,
+            discoveredByMac: Map<String, WizUdpAdapter.DiscoveredWiz>,
+        ): Pair<RoomState?, List<RecoveredWiz>> {
+            val recovered = mutableListOf<RecoveredWiz>()
+            var anyStateChanged = false
+
+            val updatedDevices = current.devices.map { existing ->
+                val match = if (existing.id in failedDeviceIds && existing.macAddress.isNotBlank()) {
+                    discoveredByMac[existing.macAddress.lowercase()]
+                } else {
+                    null
+                }
+                if (match != null) {
+                    val mDev = match.device
+                    val pilot = match.pilot
+                    val healed = existing.copy(
+                        ipAddress = mDev.ipAddress,
+                        isOn = pilot.power,
+                        brightness = pilot.brightness ?: existing.brightness,
+                        kelvin = pilot.kelvin ?: existing.kelvin,
+                        rgb = pilot.rgb,
+                        capability = if (mDev.capabilityDetected) mDev.capability else existing.capability,
+                        minKelvin = if (mDev.kelvinRangeDetected) mDev.minKelvin else existing.minKelvin,
+                        maxKelvin = if (mDev.kelvinRangeDetected) mDev.maxKelvin else existing.maxKelvin,
+                        firmwareVersion = mDev.firmwareVersion.ifBlank { existing.firmwareVersion },
+                        rssiDbm = pilot.rssiDbm ?: existing.rssiDbm,
+                        isReachable = true,
+                    )
+                    recovered.add(RecoveredWiz(device = healed, pilot = pilot))
+                    if (healed.ipAddress != existing.ipAddress ||
+                        healed.isOn != existing.isOn ||
+                        healed.brightness != existing.brightness ||
+                        healed.kelvin != existing.kelvin ||
+                        healed.rgb != existing.rgb ||
+                        healed.isReachable != existing.isReachable ||
+                        healed.capability != existing.capability ||
+                        healed.minKelvin != existing.minKelvin ||
+                        healed.maxKelvin != existing.maxKelvin ||
+                        healed.firmwareVersion != existing.firmwareVersion
+                    ) {
+                        anyStateChanged = true
+                    }
+                    healed
+                } else {
+                    existing
+                }
+            }
+
+            if (recovered.isEmpty()) return null to emptyList()
+            val nextState = if (anyStateChanged || current.isOffline) {
+                current.copy(devices = updatedDevices, isOffline = false)
+            } else {
+                null
+            }
+            return nextState to recovered
+        }
+
+        /**
+         * Progressive, non-blocking LAN sync coordinator used by [syncLiveStateFromLan].
+         * Streams live replies to UI after a short coalescing window while any unreachable bulb
+         * finishes timing out, reports all-offline immediately after the single-socket probe window,
+         * and runs MAC recovery decoupled without blocking the first fresh UI update.
+         */
+        internal suspend fun runProgressiveLanSync(
+            wizDevices: List<LightDevice>,
+            wizAdapter: LightAdapter,
+            lanNetworkProvider: LanNetworkProvider,
+            probeTimeoutMs: Int = 380,
+            progressiveFlushDelayMs: Long = 15L,
+            allowSubnetSweep: Boolean = false,
+            onFlushProbed: (probed: Map<String, LightCommand>, vpnOn: Boolean) -> Unit,
+            onAllOffline: (vpnOn: Boolean) -> Unit,
+            onRecoverMissing: suspend (failedDeviceIds: Set<String>, allowSubnetSweep: Boolean) -> List<RecoveredWiz>,
+            onApplyRecovered: (recovered: List<RecoveredWiz>, vpnOn: Boolean) -> Unit,
+        ) = coroutineScope {
+            val vpnOn = lanNetworkProvider.isVpnActive()
+            val probedMap = ConcurrentHashMap<String, LightCommand>()
+            val hasUnflushed = AtomicBoolean(false)
+            val flushLock = Mutex()
+            var pendingFlushJob: Job? = null
+
+            suspend fun flushIfNeeded() {
+                flushLock.withLock {
+                    if (!hasUnflushed.getAndSet(false)) return
+                    val snapshot = HashMap(probedMap)
+                    if (snapshot.isNotEmpty()) {
+                        onFlushProbed(snapshot, vpnOn)
+                    }
+                }
+            }
+
+            val concreteWiz = wizAdapter as? WizUdpAdapter
+            val rawResults = if (concreteWiz != null) {
+                concreteWiz.queryStates(
+                    devices = wizDevices,
+                    timeoutMs = probeTimeoutMs,
+                    onReply = { deviceId, state ->
+                        probedMap[deviceId] = state
+                        hasUnflushed.set(true)
+                        if (pendingFlushJob?.isActive != true) {
+                            pendingFlushJob = launch {
+                                delay(progressiveFlushDelayMs)
+                                flushIfNeeded()
+                            }
+                        }
+                    },
+                )
+            } else {
+                coroutineScope {
+                    wizDevices.map { d ->
+                        async {
+                            val st = wizAdapter.queryState(d)
+                            if (st != null) {
+                                probedMap[d.id] = st
+                                hasUnflushed.set(true)
+                                if (pendingFlushJob?.isActive != true) {
+                                    pendingFlushJob = launch {
+                                        delay(progressiveFlushDelayMs)
+                                        flushIfNeeded()
+                                    }
+                                }
+                            }
+                            d.id to st
+                        }
+                    }.awaitAll().toMap()
+                }
+            }
+            pendingFlushJob?.cancel()
+            for ((id, state) in rawResults) {
+                if (state != null && probedMap.putIfAbsent(id, state) == null) {
+                    hasUnflushed.set(true)
+                }
+            }
+
+            if (probedMap.isEmpty()) {
+                onAllOffline(vpnOn)
+            } else {
+                flushIfNeeded()
+            }
+
+            val missingIds = rawResults.filterValues { it == null }.keys
+            if (missingIds.isNotEmpty() && wizDevices.any { it.id in missingIds && it.macAddress.isNotBlank() }) {
+                val recovered = onRecoverMissing(missingIds, allowSubnetSweep)
+                if (recovered.isNotEmpty()) {
+                    onApplyRecovered(recovered, vpnOn)
+                }
+            }
+        }
     }
 }
 
