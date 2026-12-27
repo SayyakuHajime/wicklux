@@ -68,6 +68,7 @@ import dev.wick.app.ui.components.liquidBackdropSource
 import dev.wick.app.ui.components.rememberLiquidBackdropState
 import dev.wick.app.ui.components.springPressable
 import androidx.compose.runtime.CompositionLocalProvider
+import dev.wick.app.ui.theme.LocalSolidGlass
 import dev.wick.app.ui.theme.kelvinOrbColors
 import dev.wick.app.ui.theme.wickColors
 import kotlinx.coroutines.delay
@@ -137,14 +138,19 @@ fun WickRoot(repository: WickRepository) {
     val ambientColor = state.displayRgb?.let { (r, g, b) -> Color(r, g, b) }
         ?: kelvinOrbColors(state.displayKelvin).first
     val backdropState = rememberLiquidBackdropState()
+    val solidGlass = LocalSolidGlass.current
 
     Box(modifier = Modifier.fillMaxSize()) {
         SkyBackground(
             modifier = Modifier
                 .fillMaxSize()
-                .liquidBackdropSource(backdropState),
+                .liquidBackdropSource(
+                    state = backdropState,
+                    enabled = !solidGlass,
+                ),
             ambientColor = ambientColor,
             ambientPower = state.displayPower,
+            ambientBrightness = state.displayBrightness,
         ) {
 
             Column(
