@@ -57,6 +57,34 @@ import dev.wick.app.ui.theme.rememberFeel
 import dev.wick.app.ui.theme.wickColors
 import kotlin.math.roundToInt
 
+private val RoomCardShape = RoundedCornerShape(22.dp)
+private val RoomBadgeShape = RoundedCornerShape(14.dp)
+private val RoomPhotoFilterOn = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.12f) })
+private val RoomPhotoFilterOff = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.12f) })
+private val RoomScrimOn = Brush.horizontalGradient(
+    colorStops = arrayOf(
+        0.0f to Color(0xCC080B14),
+        0.55f to Color(0x88080B14),
+        1.0f to Color(0xBA080B14),
+    ),
+)
+private val RoomScrimOff = Brush.horizontalGradient(
+    colorStops = arrayOf(
+        0.0f to Color(0xDE0B0E17),
+        0.60f to Color(0xC80B0E17),
+        1.0f to Color(0xDE0B0E17),
+    ),
+)
+
+private val DeviceCardShape = RoundedCornerShape(20.dp)
+private val DeviceBadgeShape = RoundedCornerShape(13.dp)
+private val DeviceTopSheenDark = Brush.verticalGradient(
+    colors = listOf(Color.White.copy(alpha = 0.045f), Color.Transparent),
+)
+private val DeviceTopSheenLight = Brush.verticalGradient(
+    colors = listOf(Color.White.copy(alpha = 0.55f), Color.Transparent),
+)
+
 private val FallbackRoomVisuals: List<Pair<WickGlyph, ScenePreset>> = listOf(
     WickGlyph.ROOM_BED to ScenePreset.COZY,
     WickGlyph.ROOM_SOFA to ScenePreset.RELAX,
@@ -109,7 +137,7 @@ fun HouseSummaryBar(
     val c = wickColors
     val feel = rememberFeel()
     val anyOn = onRoomsCount > 0
-    val shape = RoundedCornerShape(20.dp)
+    val shape = DeviceCardShape
 
     Row(
         modifier = modifier
@@ -211,7 +239,7 @@ fun RoomDimmerPhotoCard(
     val (orbWarm, _) = kelvinOrbColors(room.kelvin)
     val accent = room.rgb?.let { (r, g, b) -> Color(r, g, b) } ?: orbWarm
 
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoomCardShape
     var widthPx by remember { mutableIntStateOf(1) }
     var lastHapticBucket by remember { mutableIntStateOf(-1) }
     var isDragging by remember { mutableStateOf(false) }
@@ -231,15 +259,7 @@ fun RoomDimmerPhotoCard(
         label = "roomBorder",
     )
 
-    val photoMatrix = remember(room.isOn, room.brightness) {
-        ColorMatrix().apply {
-            if (room.isOn) {
-                setToSaturation(1.12f)
-            } else {
-                setToSaturation(0.12f)
-            }
-        }
-    }
+    val photoFilter = if (room.isOn) RoomPhotoFilterOn else RoomPhotoFilterOff
 
     Box(
         modifier = modifier
@@ -281,7 +301,7 @@ fun RoomDimmerPhotoCard(
             painter = painterResource(id = presetPhotoRes(coverPreset)),
             contentDescription = room.name,
             contentScale = ContentScale.Crop,
-            colorFilter = ColorFilter.colorMatrix(photoMatrix),
+            colorFilter = photoFilter,
             alpha = if (room.isOn) (0.58f + (room.brightness / 100f) * 0.34f).coerceIn(0.58f, 0.92f) else 0.30f,
             modifier = Modifier.fillMaxSize(),
         )
@@ -290,23 +310,7 @@ fun RoomDimmerPhotoCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.horizontalGradient(
-                        colorStops = if (room.isOn) {
-                            arrayOf(
-                                0.0f to Color(0xCC080B14),
-                                0.55f to Color(0x88080B14),
-                                1.0f to Color(0xBA080B14),
-                            )
-                        } else {
-                            arrayOf(
-                                0.0f to Color(0xDE0B0E17),
-                                0.60f to Color(0xC80B0E17),
-                                1.0f to Color(0xDE0B0E17),
-                            )
-                        },
-                    ),
-                ),
+                .background(if (room.isOn) RoomScrimOn else RoomScrimOff),
         )
 
         // 3. Live horizontal dimmer progress wash
@@ -357,12 +361,12 @@ fun RoomDimmerPhotoCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoomBadgeShape)
                         .background(if (room.isOn) accent.copy(alpha = 0.22f) else Color(0xB80F1420))
                         .border(
                             width = 1.dp,
                             color = if (room.isOn) accent.copy(alpha = 0.52f) else Color.White.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoomBadgeShape,
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -468,7 +472,7 @@ fun DeviceDimmerCard(
         else -> orbWarm
     }
 
-    val shape = RoundedCornerShape(20.dp)
+    val shape = DeviceCardShape
     var widthPx by remember { mutableIntStateOf(1) }
     var lastHapticBucket by remember { mutableIntStateOf(-1) }
     var isDragging by remember { mutableStateOf(false) }
@@ -537,14 +541,7 @@ fun DeviceDimmerCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            if (c.isDark) Color.White.copy(alpha = 0.045f) else Color.White.copy(alpha = 0.55f),
-                            Color.Transparent,
-                        ),
-                    ),
-                ),
+                .background(if (c.isDark) DeviceTopSheenDark else DeviceTopSheenLight),
         )
 
         // Live horizontal brightness wash
@@ -595,12 +592,12 @@ fun DeviceDimmerCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(DeviceBadgeShape)
                         .background(if (device.isOn) accent.copy(alpha = 0.18f) else c.chip)
                         .border(
                             width = 1.dp,
                             color = if (device.isOn) accent.copy(alpha = 0.45f) else c.chipBorder,
-                            shape = RoundedCornerShape(13.dp),
+                            shape = DeviceBadgeShape,
                         ),
                     contentAlignment = Alignment.Center,
                 ) {

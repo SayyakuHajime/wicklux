@@ -29,6 +29,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,18 +64,131 @@ import dev.wick.app.ui.theme.Feel
 import dev.wick.app.ui.theme.kelvinOrbColors
 import dev.wick.app.ui.theme.rememberFeel
 import dev.wick.app.ui.theme.wickColors
+import kotlinx.coroutines.delay
 
-private enum class RoutineBucket(val label: String) {
+internal enum class RoutineBucket(val label: String) {
     MORNING("Morning"),
     AFTERNOON("Afternoon"),
     EVENING("Evening & Night"),
 }
 
-private fun bucketFor(routine: RoutineItem): RoutineBucket = when (routine.hour) {
+internal fun bucketFor(routine: RoutineItem): RoutineBucket = when (routine.hour) {
     in 5..11 -> RoutineBucket.MORNING
     in 12..17 -> RoutineBucket.AFTERNOON
     else -> RoutineBucket.EVENING
 }
+
+@Immutable
+internal data class GroupedRoutines(
+    val morning: List<RoutineItem>,
+    val afternoon: List<RoutineItem>,
+    val evening: List<RoutineItem>,
+    val activeCount: Int,
+    val totalCount: Int,
+) {
+    fun forBucket(bucket: RoutineBucket): List<RoutineItem> = when (bucket) {
+        RoutineBucket.MORNING -> morning
+        RoutineBucket.AFTERNOON -> afternoon
+        RoutineBucket.EVENING -> evening
+    }
+}
+
+/**
+ * Single-pass O(M) routine bucketing + per-bucket chronological sort + active count.
+ * Eliminates the 6-pass per-recomposition filter/any scans over `orderedRoutines`.
+ */
+internal fun groupRoutinesByBucket(routines: List<RoutineItem>): GroupedRoutines {
+    if (routines.isEmpty()) {
+        return GroupedRoutines(
+            morning = emptyList(),
+            afternoon = emptyList(),
+            evening = emptyList(),
+            activeCount = 0,
+            totalCount = 0,
+        )
+    }
+    val morning = ArrayList<RoutineItem>()
+    val afternoon = ArrayList<RoutineItem>()
+    val evening = ArrayList<RoutineItem>()
+    var activeCount = 0
+    for (i in 0 until routines.size) {
+        val r = routines[i]
+        if (r.enabled) activeCount++
+        when (bucketFor(r)) {
+            RoutineBucket.MORNING -> morning.add(r)
+            RoutineBucket.AFTERNOON -> afternoon.add(r)
+            RoutineBucket.EVENING -> evening.add(r)
+        }
+    }
+    val byMinute = Comparator<RoutineItem> { a, b ->
+        (a.hour * 60 + a.minute) - (b.hour * 60 + b.minute)
+    }
+    if (morning.size > 1) morning.sortWith(byMinute)
+    if (afternoon.size > 1) afternoon.sortWith(byMinute)
+    if (evening.size > 1) evening.sortWith(byMinute)
+    return GroupedRoutines(
+        morning = morning,
+        afternoon = afternoon,
+        evening = evening,
+        activeCount = activeCount,
+        totalCount = routines.size,
+    )
+}
+
+private val RoutineBucketFilters: List<Pair<String, RoutineBucket?>> = listOf(
+    "All" to null,
+    "Morning" to RoutineBucket.MORNING,
+    "Afternoon" to RoutineBucket.AFTERNOON,
+    "Night" to RoutineBucket.EVENING,
+)
+
+private val RoutineCardShape = RoundedCornerShape(22.dp)
+private val RoutinePhotoFilterEnabled = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.08f) })
+private val RoutinePhotoFilterDisabled = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.12f) })
+private val RoutineScrimEnabled = Brush.horizontalGradient(
+    colorStops = arrayOf(
+        0.0f to Color(0xD6080B14),
+        0.55f to Color(0xA6080B14),
+        1.0f to Color(0xC9080B14),
+    ),
+)
+private val RoutineScrimDisabled = Brush.horizontalGradient(
+    colorStops = arrayOf(
+        0.0f to Color(0xE60B0E17),
+        0.60f to Color(0xD40B0E17),
+        1.0f to Color(0xE60B0E17),
+    ),
+)
+
+private val QuickRoutineScenes = listOf(
+    ScenePreset.WAKE_UP,
+    ScenePreset.FOCUS,
+    ScenePreset.BRIGHT,
+    ScenePreset.RELAX,
+    ScenePreset.COZY,
+    ScenePreset.WIND_DOWN,
+    ScenePreset.BEDTIME,
+    ScenePreset.DEEP_RED,
+    ScenePreset.MOVIE,
+    ScenePreset.GAMING,
+    ScenePreset.FIREPLACE,
+)
+
+private val RoutineRepeatOptions = listOf(
+    "Every day" to emptySet(),
+    "Weekdays" to setOf(1, 2, 3, 4, 5),
+    "Weekends" to setOf(6, 7),
+)
+
+private val RoutineDayChips = listOf(
+    1 to "M",
+    2 to "T",
+    3 to "W",
+    4 to "T",
+    5 to "F",
+    6 to "S",
+    7 to "S",
+)
 
 @Composable
 fun RoutinesScreen(
@@ -90,21 +205,31 @@ fun RoutinesScreen(
     var selectedBucket by remember { mutableStateOf<RoutineBucket?>(null) } // null = All
     var collapsedBuckets by remember { mutableStateOf<Set<RoutineBucket>>(emptySet()) }
 
-    val orderedRoutines = remember(state.routines) {
-        state.routines.sortedBy { it.hour * 60 + it.minute }
+    val grouped = remember(state.routines) { groupRoutinesByBucket(state.routines) }
+    var upcoming by remember(state.routines) { mutableStateOf(state.nextRoutine) }
+    LaunchedEffect(state.routines) {
+        while (true) {
+            val nowMs = System.currentTimeMillis()
+            val key = RoomState.currentLocalMinuteAndDayKey(nowMs)
+            val nowMin = (key and 0xFFFFFFFFL).toInt()
+            val nowDay = (key ushr 32).toInt()
+            val next = state.nextRoutineAt(nowMin, nowDay)
+            upcoming = next
+            if (next == null) break
+            val waitMinutes = RoomState.minutesUntilRoutine(next, nowMin, nowDay)
+            val msIntoMinute = Math.floorMod(nowMs, 60_000L)
+            val delayMs = (waitMinutes * 60_000L - msIntoMinute + 1_000L).coerceIn(1_000L, 3_600_000L)
+            delay(delayMs)
+        }
     }
-    val activeCount = remember(state.routines) { state.routines.count { it.enabled } }
-    val upcoming = state.nextRoutine
     val subtitle = when {
-        orderedRoutines.isEmpty() -> "No routines yet, tap + to schedule"
-        upcoming != null -> "$activeCount active, next ${upcoming.name} at ${upcoming.timeLabel}"
-        else -> "$activeCount of ${orderedRoutines.size} active"
+        grouped.totalCount == 0 -> "No routines yet, tap + to schedule"
+        upcoming != null -> "${grouped.activeCount} active, next ${upcoming!!.name} at ${upcoming!!.timeLabel}"
+        else -> "${grouped.activeCount} of ${grouped.totalCount} active"
     }
 
-    val visibleBuckets = if (selectedBucket == null) {
-        RoutineBucket.entries
-    } else {
-        listOf(selectedBucket!!)
+    val visibleBuckets = remember(selectedBucket) {
+        if (selectedBucket == null) RoutineBucket.entries else listOf(selectedBucket!!)
     }
 
     LazyColumn(
@@ -148,15 +273,9 @@ fun RoutinesScreen(
         }
 
         // Direct-drag time-of-day filter bar
-        item {
-            val filters: List<Pair<String, RoutineBucket?>> = listOf(
-                "All" to null,
-                "Morning" to RoutineBucket.MORNING,
-                "Afternoon" to RoutineBucket.AFTERNOON,
-                "Night" to RoutineBucket.EVENING,
-            )
+        item(key = "routines_filter_bar") {
             WickSegmentedBar(
-                options = filters,
+                options = RoutineBucketFilters,
                 selected = selectedBucket,
                 onSelect = { selectedBucket = it },
                 style = WickSegmentedStyle.AMBER,
@@ -165,11 +284,13 @@ fun RoutinesScreen(
             )
         }
 
-        // Grouped collapsible routine sections
+        // Grouped collapsible routine sections (O(1) lookup from pre-bucketed map)
         val upcomingId = upcoming?.id
+        var anyVisible = false
         visibleBuckets.forEach { bucket ->
-            val group = orderedRoutines.filter { bucketFor(it) == bucket }
+            val group = grouped.forBucket(bucket)
             if (group.isNotEmpty()) {
+                anyVisible = true
                 val isCollapsed = selectedBucket == null && bucket in collapsedBuckets
                 item(key = "header_${bucket.name}") {
                     Row(
@@ -227,11 +348,12 @@ fun RoutinesScreen(
 
                 if (!isCollapsed) {
                     items(group, key = { it.id }) { routine ->
+                        val routineId = routine.id
                         RoutineCard(
                             routine = routine,
-                            isUpcoming = routine.id == upcomingId,
+                            isUpcoming = routineId == upcomingId,
                             onEdit = { editingRoutine = routine },
-                            onToggle = { onToggleRoutine(routine.id) },
+                            onToggle = { onToggleRoutine(routineId) },
                         )
                     }
                 }
@@ -239,7 +361,6 @@ fun RoutinesScreen(
         }
 
         // Empty state for filtered bucket or empty list
-        val anyVisible = visibleBuckets.any { b -> orderedRoutines.any { bucketFor(it) == b } }
         if (!anyVisible) {
             item {
                 Column(
@@ -313,7 +434,7 @@ private fun RoutineCard(
             Triple(Color(0xFFFDBA74), Color(0xFFF97316), WickGlyph.EVENING)
         else -> Triple(Color(0xFFC4B5FD), Color(0xFF8B5CF6), WickGlyph.MOON)
     }
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoutineCardShape
     val borderColor by animateColorAsState(
         targetValue = when {
             !routine.enabled -> c.cardBorder
@@ -322,11 +443,6 @@ private fun RoutineCard(
         },
         label = "routineCardBorder",
     )
-    val photoMatrix = remember(routine.enabled) {
-        ColorMatrix().apply {
-            setToSaturation(if (routine.enabled) 1.08f else 0.12f)
-        }
-    }
 
     Box(
         modifier = Modifier
@@ -341,7 +457,7 @@ private fun RoutineCard(
             painter = painterResource(id = presetPhotoRes(routine.scene)),
             contentDescription = routine.name,
             contentScale = ContentScale.Crop,
-            colorFilter = ColorFilter.colorMatrix(photoMatrix),
+            colorFilter = if (routine.enabled) RoutinePhotoFilterEnabled else RoutinePhotoFilterDisabled,
             alpha = if (routine.enabled) 0.54f else 0.22f,
             modifier = Modifier.fillMaxSize(),
         )
@@ -350,23 +466,7 @@ private fun RoutineCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.horizontalGradient(
-                        colorStops = if (routine.enabled) {
-                            arrayOf(
-                                0.0f to Color(0xD6080B14),
-                                0.55f to Color(0xA6080B14),
-                                1.0f to Color(0xC9080B14),
-                            )
-                        } else {
-                            arrayOf(
-                                0.0f to Color(0xE60B0E17),
-                                0.60f to Color(0xD40B0E17),
-                                1.0f to Color(0xE60B0E17),
-                            )
-                        },
-                    ),
-                ),
+                .background(if (routine.enabled) RoutineScrimEnabled else RoutineScrimDisabled),
         )
 
         // 3. Crisp luminous glass rim
@@ -480,34 +580,6 @@ private fun RoutineEditorSheet(
     var selectedScene by remember(initial?.id) { mutableStateOf(initial?.scene ?: ScenePreset.COZY) }
     var daysOfWeek by remember(initial?.id) { mutableStateOf(initial?.daysOfWeek ?: emptySet()) }
     var targetRoom by remember(initial?.id) { mutableStateOf(initial?.targetRoom) }
-
-    val quickScenes = listOf(
-        ScenePreset.WAKE_UP,
-        ScenePreset.FOCUS,
-        ScenePreset.BRIGHT,
-        ScenePreset.RELAX,
-        ScenePreset.COZY,
-        ScenePreset.WIND_DOWN,
-        ScenePreset.BEDTIME,
-        ScenePreset.DEEP_RED,
-        ScenePreset.MOVIE,
-        ScenePreset.GAMING,
-        ScenePreset.FIREPLACE,
-    )
-    val repeatOptions = listOf(
-        "Every day" to emptySet(),
-        "Weekdays" to setOf(1, 2, 3, 4, 5),
-        "Weekends" to setOf(6, 7),
-    )
-    val dayChips = listOf(
-        1 to "M",
-        2 to "T",
-        3 to "W",
-        4 to "T",
-        5 to "F",
-        6 to "S",
-        7 to "S",
-    )
 
     WickBottomSheet(
         title = if (isEditing) "Edit routine" else "New routine",
@@ -640,7 +712,7 @@ private fun RoutineEditorSheet(
 
         Text("Preset", color = c.inkSoft, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(quickScenes, key = { it.name }) { preset ->
+            items(QuickRoutineScenes, key = { it.name }) { preset ->
                 val active = selectedScene == preset
                 Box(
                     modifier = Modifier
@@ -667,7 +739,7 @@ private fun RoutineEditorSheet(
 
         Text("Repeat", color = c.inkSoft, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         WickChoiceRow(
-            options = repeatOptions,
+            options = RoutineRepeatOptions,
             selected = daysOfWeek,
             onSelect = { daysOfWeek = it },
         )
@@ -677,7 +749,7 @@ private fun RoutineEditorSheet(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            dayChips.forEach { (dayNum, letter) ->
+            RoutineDayChips.forEach { (dayNum, letter) ->
                 val selected = daysOfWeek.isEmpty() || dayNum in daysOfWeek
                 Box(
                     modifier = Modifier

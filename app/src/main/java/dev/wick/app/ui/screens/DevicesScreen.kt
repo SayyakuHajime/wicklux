@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -52,6 +54,18 @@ import dev.wick.app.ui.components.springPressable
 import dev.wick.app.ui.theme.wickColors
 import java.util.UUID
 
+private val AddDeviceProtocolOptions = listOf(
+    "Philips WiZ" to false,
+    "Bardi / Tuya" to true,
+)
+
+private val AddDeviceFormOptions = listOf(
+    "Ceiling" to LampForm.CEILING_DOWNLIGHT,
+    "Lamp" to LampForm.BEDSIDE_LAMP,
+    "Strip" to LampForm.LIGHT_STRIP,
+    "Plug" to LampForm.SMART_PLUG,
+)
+
 @Composable
 fun DevicesScreen(
     state: RoomState,
@@ -69,15 +83,20 @@ fun DevicesScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showNetSheet by remember { mutableStateOf(false) }
 
+    val placeDevices = state.placeDevices
+    val rooms = state.roomSummaries
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 112.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Pure hardware header: Devices + '+' (zero duplicate settings gear)
-        item {
+        item(key = "devices_header") {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -93,10 +112,9 @@ fun DevicesScreen(
             }
         }
 
-        // Adaptive Visual Device Cards (full-width hero for 1 lamp / odd last lamp, 2-col bento for pairs)
-        item {
-            val placeDevices = state.placeDevices
-            if (placeDevices.isEmpty()) {
+        // Virtualized Room Headers + DeviceDimmerCards directly inside LazyColumn
+        if (placeDevices.isEmpty()) {
+            item(key = "devices_empty") {
                 val shape = RoundedCornerShape(24.dp)
                 Column(
                     modifier = Modifier
@@ -116,84 +134,90 @@ fun DevicesScreen(
                         fontSize = 12.5.sp,
                     )
                 }
-            } else if (state.isMultiRoom) {
-                // Grouped by Room using unified modern smoked-glass DeviceDimmerCards
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    state.roomSummaries.forEachIndexed { roomIdx, room ->
-                        val (roomGlyph, _) = roomVisualFor(room.name, roomIdx)
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    WickIcon(
-                                        glyph = roomGlyph,
-                                        tint = if (room.isOn) c.amber.accent else c.inkMuted,
-                                        size = 15.dp,
-                                    )
-                                    Text(
-                                        text = room.name.uppercase(),
-                                        color = c.inkMuted,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        letterSpacing = 0.9.sp,
-                                    )
-                                }
-                                Text(
-                                    text = if (room.isOn) "Turn off" else "Turn on",
-                                    color = if (room.isOn) c.amber.accent else c.inkMuted,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .springPressable { onToggleRoomPower(room.name) }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                            }
-                            room.devices.forEach { device ->
-                                DeviceDimmerCard(
-                                    device = device,
-                                    showRoomInSubtitle = false,
-                                    onTogglePower = { onToggleDevice(device.id) },
-                                    onScrubBrightness = { pct -> onScrubDeviceBrightness(device.id, pct) },
-                                )
-                            }
+            }
+        } else if (state.isMultiRoom) {
+            rooms.forEachIndexed { roomIdx, room ->
+                val roomName = room.name
+                val roomKey = roomName.lowercase()
+                item(key = "room_hdr_$roomKey") {
+                    val (roomGlyph, _) = remember(roomName, roomIdx) { roomVisualFor(roomName, roomIdx) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, end = 4.dp, top = if (roomIdx > 0) 6.dp else 0.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            WickIcon(
+                                glyph = roomGlyph,
+                                tint = if (room.isOn) c.amber.accent else c.inkMuted,
+                                size = 15.dp,
+                            )
+                            Text(
+                                text = roomName.uppercase(),
+                                color = c.inkMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.9.sp,
+                            )
                         }
-                    }
-                }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    placeDevices.forEach { device ->
-                        DeviceDimmerCard(
-                            device = device,
-                            showRoomInSubtitle = true,
-                            onTogglePower = { onToggleDevice(device.id) },
-                            onScrubBrightness = { pct -> onScrubDeviceBrightness(device.id, pct) },
+                        Text(
+                            text = if (room.isOn) "Turn off" else "Turn on",
+                            color = if (room.isOn) c.amber.accent else c.inkMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .springPressable { onToggleRoomPower(roomName) }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                 }
+                items(
+                    items = room.devices,
+                    key = { "dev_${it.id}" },
+                ) { device ->
+                    val deviceId = device.id
+                    DeviceDimmerCard(
+                        device = device,
+                        showRoomInSubtitle = false,
+                        onTogglePower = { onToggleDevice(deviceId) },
+                        onScrubBrightness = { pct -> onScrubDeviceBrightness(deviceId, pct) },
+                    )
+                }
+            }
+        } else {
+            items(
+                items = placeDevices,
+                key = { "dev_${it.id}" },
+            ) { device ->
+                val deviceId = device.id
+                DeviceDimmerCard(
+                    device = device,
+                    showRoomInSubtitle = true,
+                    onTogglePower = { onToggleDevice(deviceId) },
+                    onScrubBrightness = { pct -> onScrubDeviceBrightness(deviceId, pct) },
+                )
             }
         }
 
         // Single Friendly Local Discovery CTA
-        item {
+        item(key = "devices_scan_cta") {
             PrimaryActionPill(
                 label = if (state.isScanning) "Searching Wi-Fi…" else "Find nearby lights",
                 glyph = WickGlyph.WIFI,
                 enabled = !state.isScanning,
                 onClick = onScanNearby,
+                modifier = Modifier.padding(top = 4.dp),
             )
         }
 
         // Grouped Utility Section (matches SettingsScreen visual hierarchy)
-        item {
+        item(key = "devices_connection_keys") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "CONNECTION & KEYS",
@@ -324,17 +348,6 @@ private fun AddDeviceDialog(
     var tuyaId by remember { mutableStateOf("") }
     var tuyaKey by remember { mutableStateOf("") }
 
-    val protocolOptions = listOf(
-        "Philips WiZ" to false,
-        "Bardi / Tuya" to true,
-    )
-    val formOptions = listOf(
-        "Ceiling" to LampForm.CEILING_DOWNLIGHT,
-        "Lamp" to LampForm.BEDSIDE_LAMP,
-        "Strip" to LampForm.LIGHT_STRIP,
-        "Plug" to LampForm.SMART_PLUG,
-    )
-
     WickBottomSheet(
         title = "Add device",
         subtitle = "Connect directly over local Wi-Fi",
@@ -381,13 +394,13 @@ private fun AddDeviceDialog(
     ) {
         Text("Protocol", color = c.inkSoft, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         WickChoiceRow(
-            options = protocolOptions,
+            options = AddDeviceProtocolOptions,
             selected = isBardi,
             onSelect = { isBardi = it },
         )
         Text("Fixture type", color = c.inkSoft, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         WickChoiceRow(
-            options = formOptions,
+            options = AddDeviceFormOptions,
             selected = selectedForm,
             onSelect = { selectedForm = it },
         )
@@ -474,12 +487,44 @@ private fun LocalKeysDialog(
             }
         },
     ) {
-        if (devices.size > 1) {
+        if (devices.size in 2..3) {
+            val options = remember(devices) { devices.map { it.name to it } }
             WickChoiceRow(
-                options = devices.map { it.name to it },
+                options = options,
                 selected = selected,
                 onSelect = { selected = it },
             )
+        } else if (devices.size > 3) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(devices, key = { it.id }) { device ->
+                    val isSelected = device.id == selected.id
+                    Box(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(CircleShape)
+                            .background(if (isSelected) c.amber.container else c.chip)
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) c.amber.accent else c.chipBorder,
+                                shape = CircleShape,
+                            )
+                            .springPressable { selected = device }
+                            .padding(horizontal = 13.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = device.name,
+                            color = if (isSelected) c.amber.accent else c.inkSoft,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
         // Hardware info strip (capability, firmware, Wi-Fi RSSI) + 1-tap Blink / Identify
         Row(
